@@ -1,0 +1,21 @@
+[package]
+name = "torchzarr-module"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "The extension module of the Python package torchzarr"
+license = "MIT"
+publish = false
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+doc = false
+test = false
+
+[dependencies]
+pyo3 = { version = "0.30.1", features = ["abi3-py311"] }
+torchzarr = { path = "..", features = ["python"] }
+
+[lints]
+workspace = true

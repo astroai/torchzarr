@@ -1,0 +1,11 @@
+/target
+__pycache__/
+*.so
+.pytest_cache/
+.ruff_cache/
+/dist/
+/fuzz/target
+/fuzz/corpus
+/fuzz/artifacts
+*.so
+__pycache__/

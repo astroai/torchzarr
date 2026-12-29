@@ -1,0 +1,262 @@
+"""Stores on servers, and on everything else that fsspec knows."""
+
+import collections
+import http.server
+import pathlib
+import pickle
+import shutil
+import threading
+import time
+
+import numpy as np
+import pytest
+import torch
+import zarr
+import zarr.codecs
+
+import torchzarr
+
+fsspec = pytest.importorskip("fsspec")
+pytest.importorskip("aiohttp")
+
+rng = np.random.default_rng(5)
+
+
+class Server(http.server.ThreadingHTTPServer):
+    """The files of a folder over HTTP."""
+
+    daemon_threads = True
+    request_queue_size = 256
+
+    def __init__(self, folder):
+        self.folder, self.delay = pathlib.Path(folder), 0
+        # The path and the range of everything that somebody has asked for, and how many answers were due at most.
+        self.questions, self.busy, self.most = [], 0, 0
+        # What to say instead of the right answer, or None: from the path, how often it was asked for, and the bytes.
+        self.change = lambda path, times, body: None
+        self.times, self.lock = collections.Counter(), threading.Lock()
+        super().__init__(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+
+    def __truediv__(self, name):
+        return f"http://127.0.0.1:{self.server_port}/{name}"
+
+    def take(self):
+        """The questions since the last time."""
+        questions, self.questions = self.questions, []
+        return questions
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def do_GET(self):
+        server, name, part = self.server, self.path.lstrip("/"), self.headers.get("Range")
+        with server.lock:
+            server.questions.append((name, part))
+            server.times[name, part] += 1
+            times = server.times[name, part]
+            server.busy += 1
+            server.most = max(server.most, server.busy)
+        time.sleep(server.delay)
+        status, body = self.find(server.folder / name, part)
+        status, body = server.change(name, times, body) or (status, body)
+        with server.lock:
+            server.busy -= 1
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command == "GET":
+            self.wfile.write(body)
+
+    do_HEAD = do_GET
+
+    def find(self, path, part):
+        if not path.is_file():
+            return 404, b""
+        body = path.read_bytes()
+        if part is None:
+            return 200, body
+        start, end = part.removeprefix("bytes=").split("-")
+        body = body[-int(end) :] if not start else body[int(start) : int(end) + 1 if end else None]
+        return 206, body
+
+    def log_message(self, *text):
+        pass
+
+
+@pytest.fixture
+def server(tmp_path):
+    server = Server(tmp_path)
+    yield server
+    server.shutdown()
+    server.server_close()
+
+
+def in_time(server, trips, call):
+    """What `call` returns, if it takes less time than so many answers one after the other. Other tests need the processor
+    as well, so one of a few tries has to be quick enough."""
+    for _ in range(5):
+        begin = time.perf_counter()
+        found = call()
+        took = time.perf_counter() - begin
+        if took < trips * server.delay:
+            return found
+    pytest.fail(f"it took {took:.2f} seconds, and one answer takes {server.delay}")
+
+
+def make(path, version=3, shards=None, count=5):
+    """A store with several arrays that have the same axes."""
+    options = {"shards": shards} if shards else {}
+    group = zarr.open_group(path, mode="w", zarr_format=version, attributes={"a": 1})
+    values = rng.normal(size=(count, 12, 40, 50)).astype("f4")
+    for i in range(count):
+        group.create_array(f"v{i}", data=values[i], chunks=(1, 20, 25), **options)
+    group.create_array("inner/names", data=np.array(["a", "bc"]))
+    zarr.consolidate_metadata(path)
+    return values
+
+
+@pytest.mark.filterwarnings("ignore")
+@pytest.mark.parametrize(("version", "shards"), [(2, None), (3, None), (3, (4, 40, 50))])
+def test_same_as_on_the_disk(server, tmp_path, version, shards):
+    make(tmp_path / "a.zarr", version, shards)
+    near, far = torchzarr.open(tmp_path / "a.zarr"), torchzarr.open(server / "a.zarr")
+    assert far.path == server / "a.zarr" and far["v0"].path == server / "a.zarr/v0"
+    assert (far.arrays, far.groups, far.attributes) == (near.arrays, near.groups, near.attributes)
+    assert far["inner/names"][:] == ["a", "bc"]
+    for index in [..., 3, ([5, 1, 1], slice(3, 30, 2)), (slice(None), 7, [4, 49])]:
+        assert torch.equal(far["v1"][index], near["v1"][index])
+    starts = np.stack([rng.integers(0, 12, 60), rng.integers(0, 30, 60), rng.integers(0, 40, 60)], 1)
+    assert torch.equal(far["v2"].crops(starts, (10, 10)), near["v2"].crops(starts, (10, 10)))
+    one, other = far.read(["v0", "v4"], [3, 2]), near.read(["v0", "v4"], [3, 2])
+    assert all(torch.equal(one[name], other[name]) for name in other)
+    copy = pickle.loads(pickle.dumps(far["v3"]))
+    assert torch.equal(copy[:], near["v3"][:])
+    # An array on its own.
+    assert torch.equal(torchzarr.open(server / "a.zarr/v3")[:], near["v3"][:])
+    with pytest.raises(FileNotFoundError):
+        torchzarr.open(server / "a.zarr/v9")
+    with pytest.raises(KeyError):
+        far["v9"]
+
+
+@pytest.mark.parametrize("shards", [None, (4, 40, 50)])
+def test_few_round_trips(server, tmp_path, shards):
+    values = make(tmp_path / "a.zarr", shards=shards)
+    address, names = server / "a.zarr", [f"v{i}" for i in range(5)]
+    fsspec.filesystem("http")
+    server.delay = 0.3
+    # The descriptions come together. Then those of all arrays are known.
+    in_time(server, 2, lambda: torchzarr.open(address)["v1"])
+    # The tables of all shards first, if there are any, and then the chunks of all arrays.
+    trips = 3 if shards else 2
+    stores = [torchzarr.open(address) for _ in range(5)]
+    found = in_time(server, trips, lambda: stores.pop().read(names, [7, 2]))
+    np.testing.assert_array_equal(np.stack([found[name] for name in names]), values[:, [7, 2]])
+    starts = np.stack([np.arange(12), rng.integers(0, 30, 12), rng.integers(0, 40, 12)], 1)
+    stores = [torchzarr.open(address) for _ in range(5)]
+    found = in_time(server, trips, lambda: stores.pop()["v2"].crops(starts, (10, 10)))
+    np.testing.assert_array_equal(found, [values[2, t, y : y + 10, x : x + 10] for t, y, x in starts])
+
+
+def test_no_chunk_twice(server, tmp_path):
+    values = make(tmp_path / "a.zarr")
+    array = torchzarr.open(server / "a.zarr")["v0"]
+    server.take()
+    # Large crops, so that two of them have most of a chunk.
+    starts = [[t, y, x] for t in range(12) for y in (0, 3) for x in (0, 2)]
+    found = array.crops(starts, (18, 20))
+    np.testing.assert_array_equal(found, [values[0, t, y : y + 18, x : x + 20] for t, y, x in starts])
+    assert max(collections.Counter(server.take()).values()) == 1
+
+
+def test_no_table_twice(server, tmp_path):
+    """Whoever asks for the array by its name each time still has what is known about it."""
+    make(tmp_path / "a.zarr", shards=(4, 40, 50))
+    store = torchzarr.open(server / "a.zarr")
+    for i in range(4):
+        store.read(["v0", "v1"], i), store["v2"][i]
+    tables = [question for question in server.take() if question[1] and question[1].startswith("bytes=-")]
+    assert len(tables) == 3
+
+
+@pytest.mark.parametrize("at", ["start", "end"])
+def test_neighbours_in_a_shard_come_together(server, tmp_path, at):
+    values = np.random.default_rng(1).normal(size=(64, 50)).astype("f4")
+    group = zarr.open_group(tmp_path / "a.zarr", mode="w")
+    codec = zarr.codecs.ShardingCodec(chunk_shape=(2, 50), index_location=at)
+    group.create_array("values", shape=(96, 50), chunks=(32, 50), dtype="f4", serializer=codec, compressors=None)
+    # Nobody has written the last shard, and one chunk of the first.
+    group["values"][:64] = values
+    values[4:6] = 0
+    group["values"][4:6] = 0
+    array = torchzarr.open(server / "a.zarr")["values"]
+    server.take()
+    np.testing.assert_array_equal(array[:], np.concatenate([values, np.zeros((32, 50))]))
+    # Three tables, and the chunks of two shards.
+    assert len(server.take()) == 5
+    np.testing.assert_array_equal(array[62:64], values[62:64])
+    assert len(server.take()) == 1
+
+
+def test_a_large_array_comes_bit_by_bit(server, tmp_path):
+    values = np.arange(1000 * 16, dtype="i4").reshape(1000, 16)
+    zarr.open_group(tmp_path / "a.zarr", mode="w").create_array("values", data=values, chunks=(1, 16))
+    array = torchzarr.open(server / "a.zarr")["values"]
+    server.take()
+    server.most, server.delay = 0, 0.005
+    np.testing.assert_array_equal(array[:], values)
+    assert len(server.take()) == 1000 and 16 < server.most <= 128
+    server.most = 0
+    np.testing.assert_array_equal(array.crops(np.arange(1000), (1,))[:, 0], values)
+    assert 16 < server.most <= 128
+
+
+def test_files_that_only_fsspec_knows(tmp_path):
+    values = make(tmp_path / "a.zarr")
+    memory, name = fsspec.filesystem("memory"), f"/{tmp_path.name}"
+    memory.put(str(tmp_path / "a.zarr"), f"{name}/a.zarr", recursive=True)
+    shutil.make_archive(tmp_path / "a", "zip", tmp_path / "a.zarr")
+    mapper = memory.get_mapper(f"{name}/a.zarr")
+    stores = [mapper, zarr.storage.LocalStore(tmp_path / "a.zarr"), zarr.storage.FsspecStore.from_mapper(mapper)]
+    for source in [f"memory:/{name}/a.zarr", f"zip://::{tmp_path / 'a.zip'}", *stores]:
+        store = torchzarr.open(source)
+        np.testing.assert_array_equal(store["v1"][2:4], values[1, 2:4])
+    assert store.keys() == ["inner", "v0", "v1", "v2", "v3", "v4"]
+    memory.rm(name, recursive=True)
+
+
+@pytest.mark.parametrize("version", [2, 3])
+def test_a_store_without_a_summary(server, tmp_path, version):
+    values = np.arange(60, dtype="i4").reshape(6, 10)
+    root = zarr.open_group(tmp_path / "a.zarr", mode="w", zarr_format=version, attributes={"a": 1})
+    root.create_group("inner").create_array("values", data=values, chunks=(4, 4))
+    memory, name = fsspec.filesystem("memory"), f"/{tmp_path.name}"
+    memory.put(str(tmp_path / "a.zarr"), name, recursive=True)
+    group = torchzarr.open(f"memory:/{name}")
+    assert group.attributes == {"a": 1} and group.groups == ["inner"] and group.arrays == []
+    assert group["inner"].arrays == ["values"] and "inner/values" in group and "other" not in group
+    np.testing.assert_array_equal(group["inner/values"][:], values)
+    memory.rm(name, recursive=True)
+    # This server does not list its files, but whoever has a name gets what it has.
+    group = torchzarr.open(server / "a.zarr")
+    np.testing.assert_array_equal(group["inner/values"][:], values)
+    assert repr(group) == f'<torchzarr.Group "{server / "a.zarr"}">'
+    with pytest.raises(OSError):
+        group.keys()
+
+
+def test_answers_that_fail(server, tmp_path):
+    values = make(tmp_path / "a.zarr")
+    server.change = lambda path, times, body: (503, b"") if "/c/" in path and times < 3 else None
+    np.testing.assert_array_equal(torchzarr.open(server / "a.zarr")["v0"][:], values[0])
+    server.change = lambda path, times, body: (500, b"") if path.endswith("v1/c/3/1/1") else None
+    array = torchzarr.open(server / "a.zarr")["v1"]
+    with pytest.raises(OSError, match="v1/c/3/1/1"):
+        array.read()
+    np.testing.assert_array_equal(array[5], values[1, 5])
+    # Bytes that are cut off are no zeros.
+    server.change = lambda path, times, body: (200, body[:-9]) if "/c/" in path else None
+    with pytest.raises(OSError):
+        torchzarr.open(server / "a.zarr")["v2"].crops([[0, 0, 0]], (30, 30))
