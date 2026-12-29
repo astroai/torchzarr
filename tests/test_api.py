@@ -1,6 +1,7 @@
 """What one can ask for: indices, crops, several arrays, times, other processes."""
 
 import pickle
+import time
 
 import numpy as np
 import pytest
@@ -239,3 +240,25 @@ def test_libraries_and_devices(store):
         torchzarr.open(store, "numpy", "cuda")
     with pytest.raises(ValueError, match="mapping"):
         torchzarr.open(b"PK")
+
+
+def test_a_description_that_changes(tmp_path):
+    """An array that was asked for by its name stays open, but only for as long as its files say the same."""
+    group = zarr.open_group(tmp_path / "store", mode="w", zarr_format=2)
+    for name in ("some", "none"):
+        group.create_array(name, data=np.arange(6), chunks=(2,), attributes={"round": 0} if name == "some" else None)
+    (tmp_path / "store/none/.zattrs").unlink(missing_ok=True)
+    zarr.open_group(tmp_path / "store/new", mode="w", zarr_format=3).create_array("some", data=np.arange(6))
+    store = torchzarr.open(tmp_path / "store")
+    names = ["some", "none", "new/some"]
+    for turn in range(1, 5):
+        for name in names:
+            assert store[name].attributes.get("round", 0) == turn - 1
+        if turn > 2:
+            # The files are old enough now that the arrays stay open.
+            time.sleep(4)
+            assert [store[name].attributes.get("round", 0) for name in names] == [turn - 1] * 3
+        for name in names:
+            zarr.open_array(tmp_path / "store" / name, mode="r+").attrs["round"] = turn
+    zarr.open_group(tmp_path / "store", mode="r+").create_array("some", data=np.arange(3.0), overwrite=True)
+    assert store["some"].shape == (3,) and store["some"].dtype == "float64"
