@@ -42,7 +42,7 @@ impl Node {
     fn find(path: &Path, far: Option<&Arc<Files>>) -> Result<Option<Node>> {
         match Group::find(path, far)? {
             Some(group) => Ok(Some(Node::Group(group))),
-            None => Ok(find_array(path, far)?.map(Node::of)),
+            None => Ok(find_array(path, far, &mut Seen::default())?.map(Node::of)),
         }
     }
 
@@ -74,14 +74,14 @@ struct Arrays(Lock<HashMap<PathBuf, Known>>);
 
 struct Known {
     array: Array,
-    /// The versions of the files that describe it, if they are on a disk.
-    versions: Versions,
+    /// The files that describe it, if they are on a disk.
+    files: Vec<Described>,
 }
 
-type Versions = [Option<Version>; 3];
+/// The name of a file that describes something, and the version of it that somebody has read, or none if there was no
+/// such file.
+type Described = (&'static str, Option<Version>);
 
-/// Those of an array, in the order in which they count.
-const OF_ARRAYS: [&str; 3] = ["zarr.json", ".zarray", ".zattrs"];
 /// So many arrays stay open at most.
 const MOST_OPEN: usize = 4096;
 
@@ -94,46 +94,37 @@ impl std::fmt::Debug for Arrays {
 impl Arrays {
     /// The array at a path, if somebody has opened it and its description is still the same.
     fn get(&self, path: &Path) -> Option<Array> {
-        let (array, versions) = {
+        let (array, files) = {
             let known = self.0.lock();
             let known = known.get(path)?;
-            (known.array.clone(), known.versions)
+            (known.array.clone(), known.files.clone())
         };
-        // What is open on a server does not change.
-        let is_same = array.is_far() || versions == OF_ARRAYS.map(|name| Version::at(&path.join(name)).ok());
+        // What is open on a server does not change, and has no files here.
+        let is_same = files.iter().all(|(name, version)| *version == Version::at(&path.join(name)).ok());
         is_same.then_some(array)
     }
 
     /// Open an array, if there is one.
     fn open(&self, path: &Path, far: Option<&Arc<Files>>) -> Result<Option<Array>> {
-        // These come first. If somebody writes a description between that and reading it, the next one opens it again.
-        let versions = match far {
-            Some(_) => Some([None; 3]),
-            None => versions_of(path),
-        };
-        let array = find_array(path, far)?;
-        if let (Some(array), Some(versions)) = (&array, versions) {
+        let mut seen = Seen::default();
+        let array = find_array(path, far, &mut seen)?;
+        if let (Some(array), false) = (&array, seen.is_young) {
             let mut known = self.0.lock();
             if known.len() >= MOST_OPEN {
                 known.clear();
             }
-            known.insert(path.to_owned(), Known { array: array.clone(), versions });
+            known.insert(path.to_owned(), Known { array: array.clone(), files: seen.files });
         }
         Ok(array)
     }
 }
 
-/// The versions of the files that describe an array, unless one is so young that another change could go unnoticed.
-fn versions_of(path: &Path) -> Option<Versions> {
-    let mut versions = [None; 3];
-    for (version, name) in versions.iter_mut().zip(OF_ARRAYS) {
-        match File::open(path.join(name)) {
-            Ok(file) if file.is_settled() => *version = Some(file.opened()),
-            Err(Error::Missing(_)) => (),
-            _ => return None,
-        }
-    }
-    Some(versions)
+/// The files that somebody has read to know what an array is.
+#[derive(Default)]
+struct Seen {
+    files: Vec<Described>,
+    /// Whether one is so young that another change of it could go unnoticed.
+    is_young: bool,
 }
 
 impl Group {
@@ -236,16 +227,16 @@ impl Group {
         Group { arrays: self.arrays.clone(), ..group }
     }
 
+    /// Open an array. It has what is known about its files, and the chunks that stay in memory. So whoever reads from it
+    /// more than once keeps it, and does not ask for it again.
     pub fn array(&self, name: &str) -> Result<Array> {
         let path = self.inside(name)?;
-        if let Some(array) = self.arrays.get(&path) {
-            return Ok(array);
-        }
-        let array = self.arrays.open(&path, self.far.as_ref())?;
+        let array = find_array(&path, self.far.as_ref(), &mut Seen::default())?;
         array.ok_or_else(|| Error::Missing(format!("{}: this is no array of Zarr", path.display())))
     }
 
-    /// A group or an array in this one, or nothing if there is neither.
+    /// A group or an array in this one, or nothing if there is neither. An array that somebody has asked for in
+    /// this way stays open, because in Python, many ask for it by its name for each batch.
     pub fn find_node(&self, name: &str) -> Result<Option<Node>> {
         let (path, far) = (self.inside(name)?, self.far.as_ref());
         if let Some(array) = self.arrays.get(&path) {
@@ -304,10 +295,19 @@ impl Group {
     }
 }
 
-/// The array at a path, if there is one.
-fn find_array(path: &Path, far: Option<&Arc<Files>>) -> Result<Option<Array>> {
-    let json = |name| json(&path.join(name), far);
-    let open = || match json("zarr.json")? {
+/// The array at a path, if there is one, and which files say so.
+fn find_array(path: &Path, far: Option<&Arc<Files>>, seen: &mut Seen) -> Result<Option<Array>> {
+    let mut json = |name| {
+        let path = path.join(name);
+        if far.is_some() {
+            return json(&path, far);
+        }
+        let (bytes, file) = read_here(&path)?.unzip();
+        seen.is_young |= file.as_ref().is_some_and(|file| !file.is_settled());
+        seen.files.push((name, file.map(|file| file.opened())));
+        bytes.map(|bytes| parse(&path, &bytes)).transpose()
+    };
+    let mut open = || match json("zarr.json")? {
         Some(about) => {
             check_version(path, about.get("zarr_format"))?;
             Array::version_3(path, &about).map(Some)
@@ -330,8 +330,11 @@ fn check_version(path: &Path, version: Option<&Value>) -> Result<()> {
 
 /// A description, if there is such a file.
 fn json(path: &Path, far: Option<&Arc<Files>>) -> Result<Option<Value>> {
-    let value = read(path, far)?.map(|bytes| serde_json::from_slice(&bytes));
-    value.transpose().map_err(|error| damaged!("{}: {error}", path.display()))
+    read(path, far)?.map(|bytes| parse(path, &bytes)).transpose()
+}
+
+fn parse(path: &Path, bytes: &[u8]) -> Result<Value> {
+    serde_json::from_slice(bytes).map_err(|error| damaged!("{}: {error}", path.display()))
 }
 
 fn is_there(path: &Path, far: Option<&Arc<Files>>) -> Result<bool> {
@@ -342,10 +345,16 @@ fn is_there(path: &Path, far: Option<&Arc<Files>>) -> Result<bool> {
 }
 
 fn read(path: &Path, far: Option<&Arc<Files>>) -> Result<Option<Vec<u8>>> {
-    if let Some(far) = far {
-        return far.description(path);
+    match far {
+        Some(far) => far.description(path),
+        None => Ok(read_here(path)?.map(|(bytes, _)| bytes)),
     }
-    steady(|| {
+}
+
+/// The bytes of a file on a disk, if there is one, and the file that had them.
+fn read_here(path: &Path) -> Result<Option<(Vec<u8>, Arc<File>)>> {
+    let mut opened = None;
+    let bytes = steady(|| {
         let file = match Disk::open(path) {
             Ok(file) => file,
             Err(Error::Missing(_)) => return Ok(None),
@@ -357,8 +366,10 @@ fn read(path: &Path, far: Option<&Arc<Files>>) -> Result<Option<Vec<u8>>> {
         let bytes = file.read_range(0..file.size());
         // It may be longer by now.
         file.file().check()?;
+        opened = Some(file.file().clone());
         bytes.map(Some)
-    })
+    })?;
+    Ok(bytes.zip(opened))
 }
 
 fn map(value: Option<Value>) -> Map {
