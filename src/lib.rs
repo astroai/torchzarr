@@ -17,13 +17,18 @@
 mod ahead;
 mod array;
 mod boxes;
+mod check;
 mod chunk;
 mod codec;
+mod codecs;
 mod error;
+mod exact;
 mod far;
+mod filter;
 mod group;
 mod kept;
 mod kind;
+mod numbers;
 mod part;
 #[cfg(feature = "python")]
 pub mod python;

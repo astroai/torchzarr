@@ -18,6 +18,7 @@ use crate::chunk::{Chunk, FAR, Opened};
 use crate::codec::{Codec, Desk, Layout, MOST_KEPT, PART, Room, fetch};
 use crate::error::{argument, damaged, unsupported};
 use crate::kept::Found;
+use crate::numbers::swap;
 use crate::part::{self, Cursor, Part, Run, Source, Target, Values, Wanted};
 use crate::{Array, Kind};
 
@@ -576,7 +577,7 @@ impl Read<'_> {
             chunk.check()?;
             let values = values?;
             if let Some(bytes) = chunk.piece().filter(|_| part.is_small(part.chunk_bytes)) {
-                let is_one_block = array.codecs.codec != Codec::Blosc;
+                let is_one_block = !matches!(array.codecs.codec, Codec::Blosc(..));
                 array.kept.keep_packed(part.number, bytes, is_one_block);
             }
             Ok(values)
@@ -623,10 +624,7 @@ impl Read<'_> {
             }
             (_, target) => {
                 let bytes = bytes.map_or_else(load, Ok)?;
-                let unpack = |out: &mut [u8]| {
-                    let shape = (&*self.array.chunks, self.size);
-                    Desk::with(|desk| codecs.decode(desk, bytes, shape, out))
-                };
+                let unpack = |out: &mut [u8]| Desk::with(|desk| codecs.decode(desk, bytes, &self.array.chunks, out));
                 part.read_whole(chunk, unpack, (target, unpacked))
             }
         }
@@ -726,15 +724,6 @@ pub fn chunks_of(section: &[Span], chunks: &[usize]) -> Vec<Vec<usize>> {
         places = places.iter().flat_map(longer).collect();
     }
     places
-}
-
-fn swap(bytes: &mut [u8], unit: usize) {
-    match unit {
-        2 => bytes.as_chunks_mut::<2>().0.iter_mut().for_each(|value| value.reverse()),
-        4 => bytes.as_chunks_mut::<4>().0.iter_mut().for_each(|value| value.reverse()),
-        8 => bytes.as_chunks_mut::<8>().0.iter_mut().for_each(|value| value.reverse()),
-        _ => {}
-    }
 }
 
 #[cfg(test)]

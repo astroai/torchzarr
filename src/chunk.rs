@@ -3,6 +3,7 @@
 //! A shard has a table with the place of each chunk, at its start or at its end.
 
 use std::collections::HashMap;
+use std::iter;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -11,28 +12,46 @@ use bolide_base::file::Bytes;
 use bolide_base::lock::Lock;
 use bolide_base::recent::Recent;
 use bolide_base::steady::{print, steady_by};
-use bolide_base::{Error, Result, Source, Version};
+use bolide_base::{DType, Error, Result, Source, Version, pool};
+use bolide_codecs::Buffer;
 use bolide_far::{Part, Piece};
-use bolide_gather::{Disk, Origin};
+use bolide_gather::{Block, Disk, Encoding, Origin, scatter};
 use serde_json::Value;
 
 use crate::ahead::Ahead;
-use crate::array::list;
-use crate::codec::{Codec, Codecs};
+use crate::array::{lengths, list};
+use crate::check;
+use crate::codec::{Desk, Press};
+use crate::codecs::Codecs;
 use crate::error::{damaged, unsupported};
+use crate::kind::Kind;
+use crate::numbers::swap;
 
 /// One read keeps at most so many shards open.
 const MOST_OPEN: usize = 64;
 
+/// What a description says about chunks in a chunk.
+#[derive(Clone, Debug)]
+pub struct Sharding {
+    /// The shape of the small ones.
+    pub chunk: Vec<usize>,
+    pub codecs: Codecs,
+    /// What has happened to the table before it was written.
+    index: Codecs,
+    starts_with_table: bool,
+    /// The bytes of a value that nobody wrote.
+    fill: Vec<u8>,
+    /// Bytes of what is swapped in another order of bytes.
+    unit: usize,
+}
+
 /// How the shards of an array look.
 pub struct Shards {
+    pub sharding: Sharding,
     /// So many chunks does a shard have along each axis.
     counts: Vec<usize>,
     /// So many shards does the array have along each axis.
     grid: Vec<usize>,
-    /// What has happened to the table before it was written.
-    codecs: Codecs,
-    starts_with_table: bool,
     /// The tables that somebody has read, by the numbers of their shards.
     tables: Recent<usize, Arc<Table>>,
 }
@@ -85,21 +104,17 @@ impl std::fmt::Debug for Shards {
     }
 }
 
-impl Shards {
-    /// From what the array says about them. It has this shape, and shards of the shape `whole` with chunks of the shape
-    /// `chunk`.
-    pub fn new(about: &Value, shape: &[usize], whole: &[usize], chunk: &[usize]) -> Result<Shards> {
-        let is_whole = |(&whole, &chunk): (&usize, &usize)| chunk > 0 && whole > 0 && whole.is_multiple_of(chunk);
-        if whole.len() != shape.len() || chunk.len() != shape.len() || !whole.iter().zip(chunk).all(is_whole) {
-            return Err(damaged!("chunks of {chunk:?} do not fill shards of {whole:?}"));
+impl Sharding {
+    /// For chunks with so many axes and values of this kind.
+    pub fn parse(about: &Value, axes: usize, kind: &Kind, fill: &[u8]) -> Result<Sharding> {
+        let chunk = lengths(about.get("chunk_shape"))?;
+        let bytes = chunk.iter().try_fold(fill.len().max(1), |all, &length| all.checked_mul(length));
+        if chunk.len() != axes || !bytes.is_some_and(|bytes| (1..=isize::MAX as usize).contains(&bytes)) {
+            return Err(damaged!("the chunks of a shard have the shape {chunk:?}"));
         }
-        let counts: Vec<_> = whole.iter().zip(chunk).map(|(whole, chunk)| whole / chunk).collect();
-        let bytes = counts.iter().try_fold(PLACE, |all, &count| all.checked_mul(count));
-        if bytes.is_none_or(|bytes| bytes > isize::MAX as usize) {
-            return Err(damaged!("no shard has {counts:?} chunks"));
-        }
-        let codecs = Codecs::version_3(list(about.get("index_codecs")), 1)?;
-        if codecs.codec != Codec::Nothing || codecs.shuffled.is_some() {
+        let number = Kind::Number(DType::UInt64);
+        let index = Codecs::version_3(list(about.get("index_codecs")), 1, &number, &[0; 8])?;
+        if !index.is_plain() {
             return Err(unsupported!("the tables of shards are compressed"));
         }
         let starts_with_table = match about.get("index_location").and_then(Value::as_str) {
@@ -107,11 +122,147 @@ impl Shards {
             Some("end") | None => false,
             Some(other) => return Err(unsupported!("the tables of shards are at the {other}")),
         };
+        let codecs = Codecs::version_3(list(about.get("codecs")), axes, kind, fill)?;
+        Ok(Sharding { chunk, codecs, index, starts_with_table, fill: fill.to_vec(), unit: kind.unit() })
+    }
+
+    /// How many chunks a shard of this shape has along each axis.
+    fn counts(&self, whole: &[usize]) -> Result<Vec<usize>> {
+        let is_whole = |(&whole, &chunk): (&usize, &usize)| whole > 0 && whole.is_multiple_of(chunk);
+        if whole.len() != self.chunk.len() || !whole.iter().zip(&self.chunk).all(is_whole) {
+            return Err(damaged!("chunks of {:?} do not fill shards of {whole:?}", self.chunk));
+        }
+        let counts: Vec<_> = whole.iter().zip(&self.chunk).map(|(whole, chunk)| whole / chunk).collect();
+        let bytes = counts.iter().try_fold(PLACE, |all, &count| all.checked_mul(count));
+        match bytes.is_some_and(|bytes| bytes <= isize::MAX as usize) {
+            true => Ok(counts),
+            false => Err(damaged!("no shard has {counts:?} chunks")),
+        }
+    }
+
+    /// The bytes of a table with so many chunks.
+    fn table_bytes(&self, count: usize) -> usize {
+        self.index.stored(PLACE * count)
+    }
+
+    fn table(&self, bytes: &[u8]) -> Result<Vec<[u64; 2]>> {
+        let number = |bytes| match self.index.is_swapped {
+            true => u64::from_ne_bytes(bytes).swap_bytes(),
+            false => u64::from_ne_bytes(bytes),
+        };
+        let numbers = self.index.checked(bytes)?.as_chunks().0.iter().copied().map(number);
+        let numbers: Vec<_> = numbers.collect();
+        Ok(numbers.as_chunks().0.to_vec())
+    }
+
+    /// No file that is right has more bytes than this for a shard with so many bytes of values.
+    pub fn most_bytes(&self, bytes: usize) -> usize {
+        let chunk = self.chunk.iter().product::<usize>() * self.fill.len().max(1);
+        let count = bytes / chunk;
+        self.codecs.most_bytes(chunk).saturating_add(PLACE).saturating_mul(count).saturating_add(check::SIZE * 8)
+    }
+
+    /// What to copy between each small chunk and a whole one of this shape, into the whole one or out of it.
+    fn blocks(&self, whole: &[usize], is_into: bool) -> Result<impl Iterator<Item = Block>> {
+        let (counts, chunk) = (self.counts(whole)?, self.chunk.clone());
+        let (mut steps, mut inside) = (vec![1; whole.len()], vec![1; whole.len()]);
+        for axis in (1..whole.len()).rev() {
+            steps[axis - 1] = steps[axis] * whole[axis];
+            inside[axis - 1] = inside[axis] * chunk[axis];
+        }
+        Ok(places(counts).map(move |place| {
+            let start = place.iter().zip(&chunk).zip(&steps).map(|((place, chunk), step)| place * chunk * step).sum();
+            let mut block = if is_into { Block::run(0, 0, start, 1) } else { Block::run(0, start as u64, 0, 1) };
+            for axis in (0..chunk.len()).rev() {
+                let (from, to) = if is_into { (inside[axis], steps[axis]) } else { (steps[axis], inside[axis]) };
+                block.repeat(chunk[axis], from as u64, to);
+            }
+            block
+        }))
+    }
+
+    /// Take a whole shard of this shape apart, and say how many bytes its values have.
+    pub fn decode(&self, bytes: &[u8], whole: &[usize], out: &mut [u8]) -> Result<usize> {
+        let (size, count) = (self.fill.len(), self.counts(whole)?.iter().product());
+        let table_bytes = self.table_bytes(count);
+        let table = match self.starts_with_table {
+            true => bytes.get(..table_bytes),
+            false => bytes.len().checked_sub(table_bytes).and_then(|start| bytes.get(start..)),
+        };
+        let table = table.ok_or_else(|| damaged!("a shard with {count} chunks has only {} bytes", bytes.len()))?;
+        let table = self.table(table)?;
+        let mut values = vec![0; self.chunk.iter().product::<usize>() * size];
+        for (block, &[start, length]) in self.blocks(whole, true)?.zip(&table) {
+            if [start, length] == NOBODY {
+                values.chunks_mut(size).for_each(|value| value.copy_from_slice(&self.fill));
+            } else {
+                let range = start.checked_add(length).map(|end| start as usize..end as usize);
+                let packed = range.and_then(|range| bytes.get(range));
+                let packed =
+                    packed.ok_or_else(|| damaged!("{length} bytes from byte {start} on are not in a shard"))?;
+                let packed = self.codecs.checked(packed)?;
+                let found = Desk::with(|desk| self.codecs.decode(desk, packed, &self.chunk, &mut values))?;
+                if found != values.len() {
+                    return Err(damaged!("a chunk has {found} bytes, and should have {}", values.len()));
+                }
+                if self.codecs.is_swapped {
+                    swap(&mut values, self.unit);
+                }
+            }
+            scatter(&values, 0, &block, Encoding::Plain { size, swapped: None }, out)?;
+        }
+        Ok(out.len())
+    }
+
+    /// Put a whole shard of this shape together, and say how many bytes at the front of `out` it has. Chunks that only
+    /// have the value for those that nobody wrote are left out.
+    pub fn encode(&self, bytes: &[u8], whole: &[usize], threads: usize, out: &mut Buffer) -> Result<usize> {
+        let size = self.fill.len();
+        let packed = pool::map_each(self.blocks(whole, false)?.collect(), threads, |block| {
+            let mut values = vec![0; self.chunk.iter().product::<usize>() * size];
+            scatter(bytes, 0, &block, Encoding::Plain { size, swapped: None }, &mut values)?;
+            if values.chunks(size).all(|value| value == self.fill) {
+                return Ok(None);
+            }
+            if self.codecs.is_swapped {
+                swap(&mut values, self.unit);
+            }
+            let mut packed = Buffer::default();
+            let size = Press::with(|press| self.codecs.encode(press, &values, &self.chunk, &mut packed))?;
+            packed.sized(size)?;
+            Ok(Some(packed))
+        })?;
+        let table_bytes = self.table_bytes(packed.len());
+        let mut at = if self.starts_with_table { table_bytes } else { 0 };
+        let (mut table, mut end) = (Vec::with_capacity(PLACE * packed.len()), at);
+        for packed in &packed {
+            let place = packed.as_ref().map_or(NOBODY, |packed| [end as u64, packed.bytes().len() as u64]);
+            end += packed.as_ref().map_or(0, |packed| packed.bytes().len());
+            let number = |number: u64| if self.index.is_swapped { number.swap_bytes() } else { number };
+            table.extend(place.into_iter().flat_map(|part| number(part).to_ne_bytes()));
+        }
+        let all = if self.starts_with_table { end } else { end + table_bytes };
+        let out = out.sized(all)?;
+        for packed in packed.iter().flatten() {
+            out[at..][..packed.bytes().len()].copy_from_slice(packed.bytes());
+            at += packed.bytes().len();
+        }
+        let mut index = Buffer::default();
+        Press::with(|press| self.index.encode(press, &table, &[packed.len(), 2], &mut index))?;
+        let to = if self.starts_with_table { &mut out[..table_bytes] } else { &mut out[end..] };
+        to.copy_from_slice(index.bytes());
+        Ok(all)
+    }
+}
+
+impl Shards {
+    /// For an array of this shape, with shards of the shape `whole`.
+    pub fn new(sharding: Sharding, shape: &[usize], whole: &[usize]) -> Result<Shards> {
+        let counts = sharding.counts(whole)?;
         Ok(Shards {
+            sharding,
             counts,
             grid: shape.iter().zip(whole).map(|(n, whole)| n.div_ceil(*whole)).collect(),
-            codecs,
-            starts_with_table,
             tables: Recent::default(),
         })
     }
@@ -172,28 +323,21 @@ impl Shards {
             let count: usize = self.counts.iter().product();
             return Err(damaged!("a file with {count} chunks has only {} bytes", file.size()));
         };
-        let start = if self.starts_with_table { 0 } else { start };
+        let start = if self.sharding.starts_with_table { 0 } else { start };
         self.table(&file.read_range(start..start + size)?, file.file().opened())
     }
 
     fn table_bytes(&self) -> u64 {
-        let count: usize = self.counts.iter().product();
-        self.codecs.stored(PLACE * count) as u64
+        self.sharding.table_bytes(self.counts.iter().product()) as u64
     }
 
     fn table(&self, bytes: &[u8], version: Version) -> Result<Table> {
-        let number = |bytes| match self.codecs.is_swapped {
-            true => u64::from_ne_bytes(bytes).swap_bytes(),
-            false => u64::from_ne_bytes(bytes),
-        };
-        let numbers = self.codecs.checked(bytes)?.as_chunks().0.iter().copied().map(number);
-        let numbers: Vec<_> = numbers.collect();
-        Ok(Table { chunks: numbers.as_chunks().0.to_vec(), version })
+        Ok(Table { chunks: self.sharding.table(bytes)?, version })
     }
 
     /// Where the table is in the file of a shard.
     pub fn place_of_table(&self) -> Part {
-        match self.starts_with_table {
+        match self.sharding.starts_with_table {
             true => Part::Between(0, self.table_bytes()),
             false => Part::Last(self.table_bytes()),
         }
@@ -354,6 +498,29 @@ impl Chunk {
     /// See whether what was read of it belongs together, and tell [`steady_by`] if not.
     pub fn check(&self) -> Result<()> {
         self.disk().map_or(Ok(()), |file| file.file().check())
+    }
+}
+
+/// All places of a grid, along the last axis first.
+pub fn places(grid: Vec<usize>) -> impl Iterator<Item = Vec<usize>> {
+    let count = grid.iter().product::<usize>();
+    let first = (count > 0).then(|| vec![0; grid.len()]);
+    let following = move |place: &Vec<usize>| {
+        let mut place = place.clone();
+        next(&mut place, &grid);
+        Some(place)
+    };
+    iter::successors(first, following).take(count)
+}
+
+/// Go on to the next place of a grid, along the last axis first.
+pub fn next(place: &mut [usize], counts: &[usize]) {
+    for (place, count) in place.iter_mut().zip(counts).rev() {
+        *place += 1;
+        if *place < *count {
+            return;
+        }
+        *place = 0;
     }
 }
 

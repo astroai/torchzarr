@@ -9,8 +9,9 @@ use bolide_base::{DType, Error, Result};
 use serde_json::Value;
 
 use crate::Map;
-use crate::chunk::{Chunk, Opened, Shards};
-use crate::codec::{Codecs, Desk, Room};
+use crate::chunk::{Chunk, Opened, Sharding, Shards, next, places};
+use crate::codec::{Desk, Room};
+use crate::codecs::Codecs;
 use crate::error::{damaged, unsupported};
 use crate::far::Files;
 use crate::kept::Kept;
@@ -64,7 +65,8 @@ impl Array {
         };
         let shape = lengths(about.get("shape"))?;
         let is_reversed = about.get("order").and_then(Value::as_str) == Some("F");
-        let codecs = Codecs::version_2(filters, about.get("compressor"), shape.len(), is_reversed, is_swapped)?;
+        let codecs =
+            Codecs::version_2(filters, about.get("compressor"), shape.len(), is_reversed, (&kind, is_swapped))?;
         let dimensions = attributes.get("_ARRAY_DIMENSIONS").and_then(Value::as_array);
         Array {
             path: path.to_owned(),
@@ -102,20 +104,21 @@ impl Array {
         let kind = Kind::version_3(whole.as_ref().or(about.get("data_type")).unwrap_or(&Value::Null))?;
         let shape = lengths(about.get("shape"))?;
         let mut chunks = lengths(about.pointer("/chunk_grid/configuration/chunk_shape"))?;
-        let mut codecs = list(about.get("codecs"));
+        let fill = kind.fill(about.get("fill_value").unwrap_or(&Value::Null))?;
+        // Text of any length has no bytes that a chunk could be filled with.
+        let filler = if kind == Kind::Text { &[] } else { &*fill };
         let mut shards = None;
-        if let [shard] = codecs
-            && shard.get("name").and_then(Value::as_str) == Some("sharding_indexed")
-        {
-            let about = shard.get("configuration").unwrap_or(&Value::Null);
-            let inner = lengths(about.get("chunk_shape"))?;
-            shards = Some(Arc::new(Shards::new(about, &shape, &chunks, &inner)?));
-            (chunks, codecs) = (inner, list(about.get("codecs")));
-        }
-        let codecs = Codecs::version_3(codecs, shape.len())?;
-        if kind == Kind::Text && (codecs.order.is_some() || codecs.shuffled.is_some()) {
-            return Err(unsupported!("text of any length has its axes or bytes in another order"));
-        }
+        let codecs = match list(about.get("codecs")) {
+            [shard] if shard.get("name").and_then(Value::as_str) == Some("sharding_indexed") => {
+                let about = shard.get("configuration").unwrap_or(&Value::Null);
+                let sharding = Sharding::parse(about, shape.len(), &kind, filler)?;
+                let (inner, codecs) = (sharding.chunk.clone(), sharding.codecs.clone());
+                shards = Some(Arc::new(Shards::new(sharding, &shape, &chunks)?));
+                chunks = inner;
+                codecs
+            }
+            list => Codecs::version_3(list, shape.len(), &kind, filler)?,
+        };
         let keys = about.get("chunk_key_encoding");
         let separator = keys.and_then(|keys| keys.pointer("/configuration/separator")?.as_str());
         let (prefix, separator) = match (keys.and_then(|keys| keys.get("name")?.as_str()), separator) {
@@ -139,7 +142,7 @@ impl Array {
             separator,
             codecs,
             has_fill: about.get("fill_value").is_some_and(|value| !value.is_null()),
-            fill: kind.fill(about.get("fill_value").unwrap_or(&Value::Null))?,
+            fill,
             kept: Arc::default(),
             far: None,
         }
@@ -240,15 +243,7 @@ impl Array {
 
     /// The places of all chunks, in the order of their numbers.
     pub(crate) fn places(&self) -> impl Iterator<Item = Vec<usize>> {
-        let grid: Vec<_> = self.grid().collect();
-        let count = grid.iter().product::<usize>();
-        let first = (count > 0).then(|| vec![0; grid.len()]);
-        let following = move |place: &Vec<usize>| {
-            let mut place = place.clone();
-            next(&mut place, &grid);
-            Some(place)
-        };
-        iter::successors(first, following).take(count)
+        places(self.grid().collect())
     }
 
     pub(crate) fn path_named(&self, numbers: &[usize]) -> PathBuf {
@@ -294,11 +289,7 @@ impl Array {
     /// No chunk that is right has more bytes in its file than this.
     pub(crate) fn most_bytes(&self) -> usize {
         match self.kind.size() {
-            // A chunk that does not get shorter is still not much longer than its values.
-            Some(size) => {
-                let bytes = size * self.chunks.iter().product::<usize>();
-                bytes.saturating_add(bytes / 8 + (1 << 16))
-            }
+            Some(size) => self.codecs.most_bytes(size * self.chunks.iter().product::<usize>()),
             None => LONGEST_TEXT,
         }
     }
@@ -406,7 +397,7 @@ impl Array {
             let packed = self.codecs.checked(packed.bytes())?;
             // Nobody knows before how long it will be. Memory that stays empty costs nothing.
             let unpacked = unpacked.sized(LONGEST_TEXT)?;
-            let size = Desk::with(|desk| self.codecs.codec.decode(&mut desk.decoder, packed, unpacked))?;
+            let size = Desk::with(|desk| self.codecs.decode(desk, packed, &self.chunks, unpacked))?;
             texts_of_any_length(&unpacked[..size]).map(Some)
         };
         let mut read = read;
@@ -417,17 +408,6 @@ impl Array {
 /// The type of whole numbers that stand for times, and what times these are.
 fn times(about: Option<&Value>) -> (Option<Value>, Option<String>) {
     about.and_then(kind::time).unzip()
-}
-
-/// Go on to the next place of a grid, along the last axis first.
-fn next(place: &mut [usize], counts: &[usize]) {
-    for (place, count) in place.iter_mut().zip(counts).rev() {
-        *place += 1;
-        if *place < *count {
-            return;
-        }
-        *place = 0;
-    }
 }
 
 /// Text of any length: how many there are, and then each with its length.

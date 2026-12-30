@@ -1,53 +1,55 @@
-//! What has happened to the bytes of a chunk before they were written.
+//! What makes the bytes of a chunk fewer.
 
 use std::cell::RefCell;
+use std::io::{Read, Write};
+use std::num::NonZeroU64;
 use std::ops::Range;
 
 use bolide_base::direct::Direct;
-use bolide_base::{Result, pool};
-use bolide_codecs::{Buffer, Decoder, lz4, unshuffle};
-use bolide_gather::{Block, Encoding, each_part, in_order, scatter};
+use bolide_base::{DType, Error, Result, pool};
+use bolide_codecs::zfp::Zfp;
+use bolide_codecs::{Blosc, BloscCodec, Buffer, Decoder, Encoder, Sort, lz4};
+use bolide_gather::{each_part, in_order};
+use libdeflater::{CompressionLvl, Compressor};
+use lzma_rust2::{CheckType, LzmaOptions, LzmaReader, LzmaWriter, XzOptions, XzReader, XzWriter};
+use pco::data_types::NumberType;
+use pco::standalone::{FileDecompressor, simple_compress, simple_decompress_into};
+use pco::{ChunkConfig, DeltaSpec, ModeSpec, PagingSpec};
 use serde_json::Value;
 
 use crate::chunk::Chunk;
-use crate::error::{damaged, unsupported};
+use crate::error::{argument, damaged, unsupported};
+use crate::numbers::{Number, Numbers};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What packs the bytes, and with which settings somebody else should do it again.
+#[derive(Clone, Debug, PartialEq)]
 pub enum Codec {
     Nothing,
-    Blosc,
-    Zstd,
-    Gzip,
-    Zlib,
-    Bzip2,
+    /// The settings stay as they are written, because nobody needs them to read.
+    Blosc(Value, usize),
+    Zstd(Value),
+    Gzip(Value),
+    Zlib(Value),
+    Bzip2(Value),
     /// A block of LZ4 as numcodecs writes it: behind the number of its bytes once it is unpacked.
     Lz4,
+    Lzma(Value),
+    /// Numbers of this type, which pcodec packs together.
+    Pco(Value, Option<Numbers>),
+    /// A stream of zfp with its own head.
+    Zfp,
 }
 
-/// All that has happened to the values of a chunk before they were written.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Codecs {
-    pub codec: Codec,
-    /// Whether four bytes with a checksum of all others follow at the end.
-    has_checksum: bool,
-    /// Whether the bytes of every number have another order than here.
-    pub is_swapped: bool,
-    /// Which axis of the array each axis of the chunk is, if they have another order.
-    pub order: Option<Vec<usize>>,
-    /// If a filter has sorted the bytes before they were packed, by their places in numbers of so many bytes.
-    pub shuffled: Option<usize>,
-}
-
-/// Bytes of a checksum.
-const CHECKSUM: usize = 4;
-/// Files that are longer than this are not read as a whole when only a part of the chunk is needed.
-const LONG: u64 = 1 << 20;
 /// It takes longer to start threads than to unpack fewer bytes than this.
 const FOR_THREADS: usize = 256 << 10;
 /// So much of a long file is read first.
 const PAGE: u64 = 4096;
 /// Bytes of a file that one thread reads at a time.
 pub const PART: usize = 1 << 20;
+/// Kilobytes that a file of LZMA can ask for. The largest that its own program has is a sixteenth of this.
+const LZMA_MEMORY: u32 = 1 << 20;
+/// Bytes before the first block of zfp.
+const ZFP_HEAD: usize = 12;
 
 /// How a file holds the values of a chunk.
 pub enum Layout {
@@ -69,14 +71,15 @@ pub struct Blocks {
 }
 
 impl Codec {
-    fn layout(self, chunk: &Chunk, bytes: Option<&[u8]>, chunk_bytes: usize) -> Result<Layout> {
+    /// Look how a chunk of `chunk_bytes` is stored. All of its bytes may be here already.
+    pub fn layout(&self, chunk: &Chunk, bytes: Option<&[u8]>, chunk_bytes: usize) -> Result<Layout> {
         let size = bytes.map_or(chunk.size(), |bytes| bytes.len() as u64);
         match self {
             Codec::Nothing if size == chunk_bytes as u64 => return Ok(Layout::Plain(0)),
             Codec::Nothing => {
                 return Err(damaged!("a chunk has {size} bytes, and should have {chunk_bytes}"));
             }
-            Codec::Blosc if size >= 16 => {}
+            Codec::Blosc(..) if size >= 16 => {}
             _ => return Ok(Layout::Whole),
         }
         let mut front = Vec::new();
@@ -124,31 +127,42 @@ impl Codec {
         Ok(Layout::Blocks(Blocks { head, size: block, ranges: ranges.collect() }))
     }
 
-    fn named(name: &str) -> Result<Codec> {
-        match name {
-            "blosc" => Ok(Codec::Blosc),
-            "zstd" => Ok(Codec::Zstd),
-            "gzip" => Ok(Codec::Gzip),
-            "zlib" => Ok(Codec::Zlib),
-            "bz2" => Ok(Codec::Bzip2),
-            "lz4" => Ok(Codec::Lz4),
-            _ => Err(unknown(name)),
-        }
+    /// One of the library numcodecs, or of Zarr 3, if there is one with this name. It packs numbers of this type, or
+    /// other values of so many bytes.
+    pub fn named(name: &str, about: &Value, size: usize, numbers: Option<Numbers>) -> Option<Codec> {
+        let about = about.clone();
+        Some(match name {
+            "blosc" => Codec::Blosc(about, size),
+            "zstd" => Codec::Zstd(about),
+            "gzip" => Codec::Gzip(about),
+            "zlib" => Codec::Zlib(about),
+            "bz2" => Codec::Bzip2(about),
+            "lz4" => Codec::Lz4,
+            "lzma" => Codec::Lzma(about),
+            "pcodec" => Codec::Pco(about, numbers),
+            "zfpy" => Codec::Zfp,
+            _ => return None,
+        })
+    }
+
+    /// Whether it takes the numbers themselves, and not their bytes. Zarr 3 makes a difference between the two.
+    pub fn takes_numbers(&self) -> bool {
+        matches!(self, Codec::Pco(..) | Codec::Zfp)
     }
 
     /// Decode a chunk into the front of `out`, and say how many bytes that are.
-    pub fn decode(self, decoder: &mut Decoder, bytes: &[u8], out: &mut [u8]) -> Result<usize> {
+    pub fn decode(&self, decoder: &mut Decoder, bytes: &[u8], out: &mut [u8]) -> Result<usize> {
         match self {
             Codec::Nothing => {
                 let room = out.get_mut(..bytes.len());
                 room.ok_or_else(|| damaged!("a chunk is longer than it should be"))?.copy_from_slice(bytes);
                 Ok(bytes.len())
             }
-            Codec::Blosc => decoder.blosc(bytes, out),
-            Codec::Zstd => decoder.zstd(bytes, out),
-            Codec::Gzip => decoder.gzip(bytes, out),
-            Codec::Zlib => decoder.zlib(bytes, out),
-            Codec::Bzip2 => decoder.bzip2(bytes, out),
+            Codec::Blosc(..) => decoder.blosc(bytes, out),
+            Codec::Zstd(_) => decoder.zstd(bytes, out),
+            Codec::Gzip(_) => decoder.gzip(bytes, out),
+            Codec::Zlib(_) => decoder.zlib(bytes, out),
+            Codec::Bzip2(_) => decoder.bzip2(bytes, out),
             Codec::Lz4 => {
                 let (&size, bytes) =
                     bytes.split_first_chunk().ok_or_else(|| damaged!("a chunk is too short for its size"))?;
@@ -157,186 +171,260 @@ impl Codec {
                     found => Err(damaged!("a chunk has {found} bytes, and not as many as it says")),
                 }
             }
-        }
-    }
-}
-
-impl Codecs {
-    /// Those of version 2, for a chunk with so many axes.
-    pub fn version_2(
-        filters: &[Value],
-        compressor: Option<&Value>,
-        axes: usize,
-        is_reversed: bool,
-        is_swapped: bool,
-    ) -> Result<Codecs> {
-        let shuffled = match filters {
-            [] => None,
-            [filter] if filter.get("id").and_then(Value::as_str) == Some("shuffle") => Some(element(filter)?),
-            _ => return Err(unsupported!("chunks are written with the filters {filters:?}")),
-        };
-        let codec = match compressor {
-            None | Some(Value::Null) => Codec::Nothing,
-            Some(compressor) => Codec::named(compressor.get("id").and_then(Value::as_str).unwrap_or_default())?,
-        };
-        Ok(Codecs {
-            codec,
-            has_checksum: false,
-            is_swapped,
-            order: (is_reversed && axes > 1).then(|| (0..axes).rev().collect()),
-            shuffled,
-        })
-    }
-
-    pub fn version_3(list: &[Value], axes: usize) -> Result<Codecs> {
-        let mut codecs = Codecs::version_2(&[], None, axes, false, false)?;
-        let mut list = list.iter().peekable();
-        let mut order: Vec<usize> = (0..axes).collect();
-        while let Some(about) = list.next_if(|about| name(about) == "transpose") {
-            order = transposed(&order, about.pointer("/configuration/order"))?;
-        }
-        codecs.order = (!order.is_sorted()).then_some(order);
-        match list.next() {
-            Some(about) if name(about) == "bytes" => {
-                let order = about.pointer("/configuration/endian").and_then(Value::as_str);
-                codecs.is_swapped = order.is_some_and(|order| (order == "big") != cfg!(target_endian = "big"));
-            }
-            Some(about) if name(about) == "vlen-utf8" => {}
-            Some(about) => return Err(unknown(name(about))),
-            None => return Err(damaged!("nothing says how chunks become bytes")),
-        }
-        for about in list {
-            match name(about) {
-                name if codecs.has_checksum => {
-                    return Err(unsupported!("chunks are packed with {name} after a checksum"));
+            Codec::Lzma(about) => match about.get("format").map_or(Some(1), Value::as_u64) {
+                Some(0..=2) if bytes.starts_with(b"\xfd7zXZ\0") => {
+                    all_of(XzReader::new_mem_limit(bytes, true, LZMA_MEMORY), out)
                 }
-                "crc32c" => codecs.has_checksum = true,
-                _ if codecs.codec != Codec::Nothing => return Err(unsupported!("chunks are packed twice")),
-                "numcodecs.shuffle" if codecs.shuffled.is_none() => {
-                    codecs.shuffled = Some(element(about.get("configuration").unwrap_or(&Value::Null))?);
+                Some(0..=2) => {
+                    all_of(LzmaReader::new_mem_limit(bytes, LZMA_MEMORY, None).map_err(|error| lzma(&error))?, out)
                 }
-                // The library numcodecs writes the same bytes under names of its own.
-                name => codecs.codec = Codec::named(name.strip_prefix("numcodecs.").unwrap_or(name))?,
+                _ => Err(unsupported!("chunks are written with LZMA, but without its head")),
+            },
+            Codec::Pco(..) => unpack_pco(bytes, out),
+            Codec::Zfp => match bytes.split_at_checked(ZFP_HEAD) {
+                // The last 12 bits are not all the same, unless more follow them.
+                Some((head, bytes)) if head[10] >> 4 != 0xf || head[11] != 0xff => Zfp::parse(head)?.unpack(bytes, out),
+                Some(_) => Err(unsupported!("zfp left out what no single number says")),
+                None => Err(damaged!("a chunk is too short for zfp")),
+            },
+        }
+    }
+
+    /// Pack bytes into the front of `out`, and say how many these are.
+    pub fn encode(&self, press: &mut Press, bytes: &[u8], out: &mut Buffer) -> Result<usize> {
+        // A setting that is not there, or null, has the usual value.
+        let number = |about: &Value, key: &str, usual: i64| match about.get(key) {
+            None | Some(Value::Null) => Ok(usual),
+            Some(number) => number.as_i64().ok_or_else(|| argument!("a codec has the {key} {number}")),
+        };
+        let level = |about: &Value, usual: i64, most: i64| {
+            let level = number(about, "level", usual)?;
+            let level = if level < 0 { usual } else { level };
+            if level > most {
+                return Err(argument!("a codec has the level {level}, and the highest is {most}"));
             }
-        }
-        Ok(codecs)
-    }
-
-    /// Whether to read a chunk as a whole, before anybody looks at how it is stored.
-    pub fn wants_whole(&self, chunk: &Chunk) -> bool {
-        match self.codec {
-            _ if self.has_checksum || self.order.is_some() || self.shuffled.is_some() => true,
-            Codec::Nothing => false,
-            _ if chunk.bytes().is_some() => true,
-            Codec::Blosc => chunk.size() <= LONG,
-            _ => true,
-        }
-    }
-
-    /// The bytes of a chunk that are work for one thread, about, if several can work on the same chunk.
-    pub fn part_bytes(&self) -> Option<usize> {
-        match self.codec {
-            _ if self.order.is_some() || self.shuffled.is_some() => None,
-            Codec::Nothing if !self.has_checksum => Some(PART),
-            Codec::Blosc => Some(FOR_THREADS),
-            _ => None,
-        }
-    }
-
-    /// Look how a chunk of `chunk_bytes` is stored. All of its bytes may be here already.
-    pub fn layout(&self, chunk: &Chunk, bytes: Option<&[u8]>, chunk_bytes: usize) -> Result<Layout> {
-        if self.order.is_some() || self.shuffled.is_some() {
-            return Ok(Layout::Whole);
-        }
-        self.codec.layout(chunk, bytes, chunk_bytes)
-    }
-
-    /// The bytes without their checksum, if it is right.
-    pub fn checked<'a>(&self, bytes: &'a [u8]) -> Result<&'a [u8]> {
-        if !self.has_checksum {
-            return Ok(bytes);
-        }
-        let (bytes, checksum) =
-            bytes.split_last_chunk::<CHECKSUM>().ok_or_else(|| damaged!("a chunk is too short for its checksum"))?;
-        if crc32c::crc32c(bytes) != u32::from_le_bytes(*checksum) {
-            return Err(damaged!("the checksum of a chunk is wrong"));
-        }
-        Ok(bytes)
-    }
-
-    /// Bytes that take so many in a file, if no codec makes them fewer.
-    pub fn stored(&self, bytes: usize) -> usize {
-        bytes + if self.has_checksum { CHECKSUM } else { 0 }
-    }
-
-    /// Decode a chunk that has this shape and values of `size` bytes, and say how many bytes that are.
-    pub fn decode(
-        &self,
-        desk: &mut Desk,
-        bytes: &[u8],
-        (shape, size): (&[usize], usize),
-        out: &mut [u8],
-    ) -> Result<usize> {
-        let Some(order) = &self.order else {
-            return self.sorted(&mut desk.decoder, &mut desk.shuffled, bytes, out);
+            Ok(level)
         };
-        let stored = desk.packed.sized(out.len())?;
-        let found = self.sorted(&mut desk.decoder, &mut desk.shuffled, bytes, stored)?;
-        // How far the next value along each axis of the array is, as the chunk has them and as they should be.
-        let (mut from, mut step) = (vec![0; shape.len()], 1);
-        for &axis in order.iter().rev() {
-            from[axis] = step;
-            step *= shape[axis] as u64;
+        match self {
+            Codec::Nothing => {
+                out.sized(bytes.len())?.copy_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            Codec::Blosc(about, size) => {
+                let size = number(about, "typesize", *size as i64)?.max(1) as usize;
+                let codec = match about.get("cname").and_then(Value::as_str) {
+                    // They only differ in how long the packer looks.
+                    Some("lz4" | "lz4hc") | None => BloscCodec::Lz4,
+                    Some("blosclz") => BloscCodec::BloscLz,
+                    Some("snappy") => BloscCodec::Snappy,
+                    Some("zlib") => BloscCodec::Zlib,
+                    Some("zstd") => BloscCodec::Zstd,
+                    Some(other) => return Err(argument!("blosc has no codec {other}")),
+                };
+                let usual = Value::from("shuffle");
+                let shuffle = about.get("shuffle").unwrap_or(&usual);
+                let sort = match (shuffle.as_str(), shuffle.as_i64()) {
+                    (Some("noshuffle"), _) | (_, Some(0)) => Sort::Nothing,
+                    (Some("shuffle"), _) | (_, Some(1)) => Sort::Bytes,
+                    (Some("bitshuffle"), _) | (_, Some(2)) => Sort::Bits,
+                    // This is what numcodecs takes, if it has the choice.
+                    (_, Some(-1)) => {
+                        if size == 1 {
+                            Sort::Bits
+                        } else {
+                            Sort::Bytes
+                        }
+                    }
+                    _ => return Err(argument!("blosc cannot shuffle by {shuffle}")),
+                };
+                let level = u8::try_from(number(about, "clevel", 5)?).ok().filter(|level| *level <= 9);
+                let level = level.ok_or_else(|| argument!("the levels of blosc go from 0 to 9"))?;
+                press.encoder.blosc(&Blosc { codec, level, sort, size }, bytes, out)
+            }
+            Codec::Zstd(about) => {
+                let level = i32::try_from(number(about, "level", 0)?).unwrap_or(i32::MAX);
+                press.encoder.zstd(level, bytes, out)
+            }
+            Codec::Gzip(about) => {
+                let level = level(about, 1, 9)? as u8;
+                let gzip = match &mut press.gzip {
+                    Some((known, gzip)) if *known == level => gzip,
+                    other => {
+                        let level_of_gzip = CompressionLvl::new(level.into()).unwrap_or_default();
+                        &mut other.insert((level, Compressor::new(level_of_gzip))).1
+                    }
+                };
+                let most = gzip.gzip_compress_bound(bytes.len());
+                let packed = gzip.gzip_compress(bytes, out.sized(most)?);
+                packed.map_err(|error| Error::Internal(format!("gzip failed: {error}")))
+            }
+            Codec::Zlib(about) => press.encoder.zlib(level(about, 6, 9)? as u8, bytes, out),
+            Codec::Bzip2(about) => press.encoder.bzip2(level(about, 1, 9)? as u32, bytes, out),
+            Codec::Lz4 => {
+                let size = u32::try_from(bytes.len()).map_err(|_| argument!("a chunk of LZ4 has at most 4 GB"))?;
+                let packed = press.encoder.lz4_block(bytes, &mut press.room)?;
+                let out = out.sized(4 + packed)?;
+                out[..4].copy_from_slice(&size.to_le_bytes());
+                out[4..].copy_from_slice(&press.room.bytes()[..packed]);
+                Ok(out.len())
+            }
+            Codec::Lzma(about) => {
+                let packed = pack_lzma(about, number(about, "preset", 6)?, bytes)?;
+                out.sized(packed.len())?.copy_from_slice(&packed);
+                Ok(packed.len())
+            }
+            Codec::Pco(about, numbers) => {
+                let order = number(about, "delta_encoding_order", 1)? as usize;
+                let numbers = numbers.ok_or_else(|| argument!("pcodec only packs numbers"))?;
+                let config = ChunkConfig::default()
+                    .with_compression_level(level(about, 8, 12)? as usize)
+                    .with_mode_spec(match about.get("mode_spec").and_then(Value::as_str) {
+                        Some("classic") => ModeSpec::Classic,
+                        _ => ModeSpec::Auto,
+                    })
+                    .with_delta_spec(match about.get("delta_spec").and_then(Value::as_str) {
+                        Some("no_op" | "none") => DeltaSpec::NoOp,
+                        Some("try_lookback") => DeltaSpec::TryLookback,
+                        Some("try_consecutive") => DeltaSpec::TryConsecutive(order),
+                        _ if about.get("delta_encoding_order").is_some_and(Value::is_u64) => {
+                            DeltaSpec::TryConsecutive(order)
+                        }
+                        _ => DeltaSpec::Auto,
+                    })
+                    .with_paging_spec(PagingSpec::EqualPagesUpTo(
+                        number(about, "equal_pages_up_to", pco::DEFAULT_MAX_PAGE_N as i64)?.max(1) as usize,
+                    ))
+                    .with_enable_8_bit(true);
+                let packed = pack_pco(numbers, bytes, &config)?;
+                out.sized(packed.len())?.copy_from_slice(&packed);
+                Ok(packed.len())
+            }
+            Codec::Zfp => Err(unsupported!("this version does not write zfp")),
         }
-        let (mut values, mut to) = (Block::run(0, 0, 0, 1), 1);
-        for (axis, &length) in shape.iter().enumerate().rev() {
-            values.repeat(length, from[axis], to);
-            to *= length;
-        }
-        if found == out.len() {
-            scatter(stored, 0, &values, Encoding::Plain { size, swapped: None }, out)?;
-        }
-        Ok(found)
     }
+}
 
-    /// The same without the order of the axes.
-    fn sorted(&self, decoder: &mut Decoder, room: &mut Buffer, bytes: &[u8], out: &mut [u8]) -> Result<usize> {
-        let Some(size) = self.shuffled else {
-            return self.codec.decode(decoder, bytes, out);
+/// Read all that is there into the front of `out`.
+fn all_of(mut packed: impl Read, out: &mut [u8]) -> Result<usize> {
+    let mut found = 0;
+    loop {
+        let read = match &mut out[found..] {
+            // There may be nothing else, but its checksum comes last.
+            [] => match packed.read(&mut [0]).map_err(|error| lzma(&error))? {
+                0 => return Ok(found),
+                _ => return Err(damaged!("a chunk is longer than it should be")),
+            },
+            rest => packed.read(rest).map_err(|error| lzma(&error))?,
         };
-        let shuffled = room.sized(out.len())?;
-        let found = self.codec.decode(decoder, bytes, shuffled)?;
-        unshuffle(size, &shuffled[..found], out)
+        if read == 0 {
+            return Ok(found);
+        }
+        found += read;
     }
 }
 
-/// The size of the numbers whose bytes a filter has sorted.
-fn element(about: &Value) -> Result<usize> {
-    let size = about.get("elementsize").map_or(Some(4), Value::as_u64);
-    let size = size.and_then(|size| usize::try_from(size).ok());
-    size.ok_or_else(|| damaged!("bytes are sorted for numbers of {:?} bytes", about.get("elementsize")))
+fn lzma(error: &std::io::Error) -> Error {
+    damaged!("lzma cannot unpack a chunk: {error}")
 }
 
-/// The name of a codec of version 3.
-fn name(about: &Value) -> &str {
-    about.get("name").and_then(Value::as_str).unwrap_or_default()
-}
-
-fn unknown(name: &str) -> bolide_base::Error {
-    let name = if name.is_empty() { "something without a name" } else { name };
-    unsupported!("chunks are written with {name}, which this version does not read")
-}
-
-/// The order of the axes after one more change.
-fn transposed(axes: &[usize], order: Option<&Value>) -> Result<Vec<usize>> {
-    let number = |value: &Value| value.as_u64().map(|axis| axis as usize);
-    let order: Option<Vec<_>> = order.and_then(Value::as_array).and_then(|order| order.iter().map(number).collect());
-    let mut sorted = order.clone().unwrap_or_default();
-    sorted.sort_unstable();
-    match order {
-        Some(order) if sorted.iter().copied().eq(0..axes.len()) => Ok(order.iter().map(|&axis| axes[axis]).collect()),
-        order => Err(damaged!("the axes of a chunk have the order {order:?}")),
+fn pack_lzma(about: &Value, preset: i64, bytes: &[u8]) -> Result<Vec<u8>> {
+    if about.get("filters").is_some_and(|filters| !filters.is_null()) {
+        return Err(unsupported!("this version does not write LZMA with filters"));
     }
+    // The highest bit stands for one that takes longer.
+    let preset = (preset & 0x7fff_ffff) as u32;
+    if preset > 9 {
+        return Err(argument!("the levels of LZMA go from 0 to 9"));
+    }
+    let failed = |error: std::io::Error| Error::Internal(format!("lzma failed: {error}"));
+    match about.get("format").map_or(Some(1), Value::as_u64) {
+        Some(1) => {
+            let mut options = XzOptions::with_preset(preset);
+            options.set_check_sum_type(match about.get("check").and_then(Value::as_i64) {
+                None | Some(-1 | 4) => CheckType::Crc64,
+                Some(0) => CheckType::None,
+                Some(1) => CheckType::Crc32,
+                Some(10) => CheckType::Sha256,
+                Some(other) => return Err(argument!("LZMA has no checksum {other}")),
+            });
+            options.set_block_size(None::<NonZeroU64>);
+            let mut packed = XzWriter::new(Vec::new(), options).map_err(failed)?;
+            packed.write_all(bytes).map_err(failed)?;
+            packed.finish().map_err(failed)
+        }
+        Some(2) => {
+            let options = LzmaOptions::with_preset(preset);
+            let size = Some(bytes.len() as u64);
+            let mut packed = LzmaWriter::new_use_header(Vec::new(), &options, size).map_err(failed)?;
+            packed.write_all(bytes).map_err(failed)?;
+            packed.finish().map_err(failed)
+        }
+        _ => Err(unsupported!("this version does not write LZMA without its head")),
+    }
+}
+
+/// Do something with the type of Rust for a type of numbers of pcodec.
+macro_rules! with_number_of_pco {
+    ($dtype:expr, $number:ident => $body:expr, $other:expr) => {{
+        macro_rules! with {
+            ($rust:ty) => {{
+                type $number = $rust;
+                $body
+            }};
+        }
+        match $dtype {
+            DType::UInt8 => with!(u8),
+            DType::Int8 => with!(i8),
+            DType::UInt16 => with!(u16),
+            DType::Int16 => with!(i16),
+            DType::UInt32 => with!(u32),
+            DType::Int32 => with!(i32),
+            DType::UInt64 => with!(u64),
+            DType::Int64 => with!(i64),
+            DType::Float16 => with!(half::f16),
+            DType::Float32 => with!(f32),
+            DType::Float64 => with!(f64),
+            _ => $other,
+        }
+    }};
+}
+
+/// Unpack numbers of pcodec, in the order of bytes of this machine. The file says which type they have.
+fn unpack_pco(bytes: &[u8], out: &mut [u8]) -> Result<usize> {
+    let failed = |error: pco::errors::PcoError| damaged!("pcodec cannot unpack a chunk: {error}");
+    let (file, rest) = FileDecompressor::new(bytes).map_err(failed)?;
+    let dtype = match file.peek_number_type_or_termination(rest).map_err(failed)? {
+        None => return Ok(0),
+        Some(NumberType::U8) => DType::UInt8,
+        Some(NumberType::I8) => DType::Int8,
+        Some(NumberType::U16) => DType::UInt16,
+        Some(NumberType::I16) => DType::Int16,
+        Some(NumberType::U32) => DType::UInt32,
+        Some(NumberType::I32) => DType::Int32,
+        Some(NumberType::U64) => DType::UInt64,
+        Some(NumberType::I64) => DType::Int64,
+        Some(NumberType::F16) => DType::Float16,
+        Some(NumberType::F32) => DType::Float32,
+        Some(NumberType::F64) => DType::Float64,
+        Some(other) => return Err(unsupported!("pcodec has numbers of the type {other:?}")),
+    };
+    with_number_of_pco!(dtype, T => {
+        let mut numbers = vec![T::default(); out.len() / dtype.size()];
+        let progress = simple_decompress_into(bytes, &mut numbers).map_err(failed)?;
+        if !progress.finished {
+            return Err(damaged!("a chunk is longer than it should be"));
+        }
+        T::put(numbers[..progress.n_processed].iter().copied(), Numbers::here(dtype).is_big, out);
+        Ok(progress.n_processed * dtype.size())
+    }, Err(unsupported!("pcodec has no {}", dtype.name())))
+}
+
+fn pack_pco(numbers: Numbers, bytes: &[u8], config: &ChunkConfig) -> Result<Vec<u8>> {
+    let dtype = numbers.dtype;
+    let packed = with_number_of_pco!(dtype, T => {
+        simple_compress(&T::each(bytes, numbers.is_big).collect::<Vec<_>>(), config)
+    }, return Err(argument!("pcodec does not pack {}", dtype.name())));
+    packed.map_err(|error| argument!("pcodec cannot pack a chunk: {error}"))
 }
 
 impl Blocks {
@@ -414,8 +502,18 @@ pub struct Desk {
     pub decoder: Decoder,
     /// The bytes of one as its file has them.
     pub packed: Buffer,
-    /// The same, unpacked, if a filter has sorted them.
-    shuffled: Buffer,
+    /// What it is on the way from there to its values.
+    pub between: [Buffer; 2],
+}
+
+/// The same for a thread that packs chunks.
+#[derive(Default)]
+pub struct Press {
+    encoder: Encoder,
+    gzip: Option<(u8, Compressor)>,
+    room: Buffer,
+    /// What a chunk is on the way from its values to its file.
+    pub between: [Buffer; 2],
 }
 
 /// The same for a chunk whose blocks may be done by others: its file, and what was in it.
@@ -434,11 +532,29 @@ impl Desk {
         thread_local! {
             static DESK: RefCell<Desk> = RefCell::default();
         }
-        DESK.with_borrow_mut(|desk| {
-            let result = work(desk);
+        DESK.with(|desk| {
+            // Chunks in a chunk are decoded while somebody is at the desk.
+            let Ok(mut desk) = desk.try_borrow_mut() else { return work(&mut Desk::default()) };
+            let result = work(&mut desk);
             desk.decoder.shrink(MOST_KEPT);
             desk.packed.shrink(MOST_KEPT);
-            desk.shuffled.shrink(MOST_KEPT);
+            desk.between.iter_mut().for_each(|room| room.shrink(MOST_KEPT));
+            result
+        })
+    }
+}
+
+impl Press {
+    /// Do something with the press of this thread.
+    pub fn with<T>(work: impl FnOnce(&mut Press) -> T) -> T {
+        thread_local! {
+            static PRESS: RefCell<Press> = RefCell::default();
+        }
+        PRESS.with(|press| {
+            let Ok(mut press) = press.try_borrow_mut() else { return work(&mut Press::default()) };
+            let result = work(&mut press);
+            press.room.shrink(MOST_KEPT);
+            press.between.iter_mut().for_each(|room| room.shrink(MOST_KEPT));
             result
         })
     }

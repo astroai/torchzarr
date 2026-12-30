@@ -361,25 +361,40 @@ def test_out_and_libraries(tmp_path):
         variable[7]
 
 
-@pytest.mark.filterwarnings("ignore")
-def test_what_it_refuses(tmp_path):
-    group = zarr.open_group(tmp_path / "2", mode="w", zarr_format=2)
-    group.create_array("filter", shape=(2, 2), dtype="f4", filters=[numcodecs.Delta("f4")])
-    group.create_array("lzma", shape=(2, 2), dtype="f4", compressors=numcodecs.LZMA())
-    group = zarr.open_group(tmp_path / "3", mode="w", zarr_format=3)
-    zstd, checksum, order = zarr.codecs.ZstdCodec(), zarr.codecs.Crc32cCodec(), zarr.codecs.TransposeCodec(order=(1, 0))
-    options = {"shape": (4, 4), "dtype": "f4"}
-    group.create_array("twice", compressors=[zstd, zarr.codecs.GzipCodec()], **options)
-    group.create_array("checksum", compressors=[checksum, zstd], **options)
-    shards = zarr.codecs.ShardingCodec(chunk_shape=(2, 2))
-    group.create_array("inner", serializer=zarr.codecs.ShardingCodec(chunk_shape=(2, 2), codecs=[shards]), **options)
-    group.create_array("order", serializer=shards, filters=[order], compressors=None, **options)
-    group.create_array("outer", serializer=shards, compressors=[zstd], **options)
-    names = [f"2/{name}" for name in ("filter", "lzma")]
-    for name in names + [f"3/{name}" for name in ("twice", "checksum", "inner", "order", "outer")]:
-        store, name = name.split("/")
-        with pytest.raises(NotImplementedError):
-            torchzarr.open(tmp_path / store)[name][...]
+CODECS = [
+    ([{"name": "bytes"}, {"name": "packjpeg"}], "written with packjpeg, which this version does not read"),
+    ([{"name": "packjpeg"}, {"name": "bytes"}], "written with packjpeg, which this version does not read"),
+    ([{}], "written with something without a name"),
+    ([], "nothing says how chunks become bytes"),
+    ([{"name": "zstd"}, {"name": "bytes"}], "nothing says how chunks become bytes before zstd comes"),
+    ([{"name": "bytes"}, {"name": "zstd"}, {"name": "transpose"}], "chunks have become bytes before transpose comes"),
+    ([{"name": "bytes"}, {"name": "bytes"}], "chunks have become bytes before bytes comes"),
+    ([{"name": "transpose", "configuration": {"order": [0, 0]}}, "bytes"], "the axes of a chunk have the order"),
+    ([{"name": "numcodecs.delta"}, "bytes"], None),
+    ([{"name": "numcodecs.delta", "configuration": {"dtype": "<U4"}}, "bytes"], "which are no numbers"),
+    ([{"name": "numcodecs.delta", "configuration": {"dtype": "<c16"}}, "bytes"], "a chunk has 8 bytes"),
+    ([{"name": "numcodecs.quantize", "configuration": {"digits": 2, "dtype": "i4"}}, "bytes"], "makes int32 of int32"),
+    ([{"name": "numcodecs.fixedscaleoffset", "configuration": {"scale": 1}}, "bytes"], "has the offset None"),
+    ([{"name": "scale_offset", "configuration": {"scale": "x"}}, "bytes"], "is no float32"),
+    ([{"name": "cast_value", "configuration": {"data_type": "int7"}}, "bytes"], 'there is no type "int7"'),
+    ([{"name": "cast_value", "configuration": {"data_type": "int8", "rounding": "up"}}, "bytes"], "how to round"),
+    (["bytes", {"name": "crc32c", "configuration": {"location": "middle"}}], "a checksum is at the middle"),
+    (["bytes", {"name": "numcodecs.lzma", "configuration": {"format": 3}}], "without its head"),
+]
+
+
+@pytest.mark.parametrize(("codecs", "message"), CODECS)
+def test_steps_that_nobody_knows(tmp_path, codecs, message):
+    path = tmp_path / "x/c/0/0"
+    if message is None:
+        # A filter without a type is for that of the array.
+        same(describe(tmp_path, 3, codecs=codecs)[...], np.zeros((2, 2), "f4"))
+        return
+    with pytest.raises((NotImplementedError, OSError), match=message):
+        array = describe(tmp_path, 3, codecs=codecs)
+        path.parent.mkdir(parents=True)
+        path.write_bytes(bytes(8))
+        array[...]
 
 
 def test_blocks_that_stay(tmp_path):
