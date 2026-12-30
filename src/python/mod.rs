@@ -2,7 +2,9 @@
 
 mod plain;
 mod select;
+mod values;
 
+use std::iter;
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::sync::Arc;
 
@@ -11,10 +13,11 @@ use bolide_base::{Array as Memory, DType, Error, pool, recent};
 use bolide_far::python::{Given, away};
 use pyo3::exceptions::{PyKeyError, PyOSError, PyTypeError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyTuple};
+use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 
-use crate::{Array, Kind, Node, Span, ask_all};
+use crate::{Array, Form, Kind, Node, Span, ask_all};
 use select::{Boxes, Selection};
+use values::Values;
 
 /// What tensors are made, where, and by how many threads.
 #[derive(Clone)]
@@ -75,6 +78,8 @@ struct Dataset {
     root: Arc<Root>,
     array: Array,
     place: String,
+    /// The names of the field that this is, from the outermost record on, or none if this is all of the array.
+    fields: Vec<String>,
 }
 
 /// A path as Python has it, or an address as text.
@@ -92,45 +97,42 @@ fn name(path: &Path) -> Name {
     }
 }
 
-/// A read of rows, as [`Array::read_rows`] wants it.
+/// A read of rows, as [`Array::read_rows`] wants it. Values of any length have a row each.
 struct Rows<'a> {
     array: &'a Array,
     axes: usize,
     rows: Vec<u64>,
     section: &'a [Span],
-    dtype: DType,
     shape: &'a [usize],
 }
 
 impl<'a> Rows<'a> {
     fn new(array: &'a Array, selection: &'a Selection) -> PyResult<Rows<'a>> {
-        let (axes, rows, section) = selection.rows(&array.shape)?;
-        Ok(Rows { array, axes, rows, section, dtype: array.dtype()?, shape: &selection.shape })
+        let (axes, rows, section) = match array.form.kind.is_any_length() {
+            true => (array.shape.len(), selection.values(&array.shape)?, &[][..]),
+            false => selection.rows(&array.shape)?,
+        };
+        Ok(Rows { array, axes, rows, section, shape: &selection.shape })
     }
 
     fn read(&self, out: &mut [u8], threads: usize) -> bolide_base::Result<()> {
         self.array.read_rows(self.axes, &self.rows, self.section, out, threads)
     }
 
-    fn make(&self, threads: usize) -> bolide_base::Result<Memory> {
-        let mut memory = Memory::new(self.dtype, self.shape)?;
-        self.read(memory.bytes_mut(), threads)?;
-        Ok(memory)
+    fn values(&self, threads: usize) -> bolide_base::Result<Values> {
+        let (form, shape) = (&self.array.form, self.shape);
+        if !form.kind.is_any_length() {
+            return Values::read(form, shape, threads, |bytes| self.read(bytes, threads));
+        }
+        let values = self.array.any_length(&self.rows, threads)?;
+        Ok(match form.kind {
+            Kind::Blobs => Values::Blobs(values, shape.to_vec()),
+            _ => {
+                let texts = values.into_iter().map(|text| String::from_utf8_lossy_owned(text));
+                Values::Texts(texts.collect(), shape.to_vec())
+            }
+        })
     }
-}
-
-/// Lists in lists, from texts one after the other.
-fn nested<'py>(py: Python<'py>, texts: Vec<String>, shape: &[usize]) -> PyResult<Bound<'py, PyAny>> {
-    let Some((_, inner)) = shape.split_first() else {
-        return Ok(texts.first().into_pyobject(py)?.into_any());
-    };
-    let mut values = PyList::new(py, texts)?;
-    for (axis, &n) in inner.iter().enumerate().rev() {
-        let count = shape[..=axis].iter().product::<usize>();
-        let parts = (0..count).map(|i| values.get_slice(i * n, (i + 1) * n));
-        values = PyList::new(py, parts.collect::<Vec<_>>())?;
-    }
-    Ok(values.into_any())
 }
 
 /// Check that a tensor of the caller has the type and the shape of a result.
@@ -146,27 +148,26 @@ fn check_out(view: &View, dtype: DType, shape: &[usize]) -> PyResult<()> {
     )))?
 }
 
-/// Fill the tensor of the caller, or a new one.
+/// Fill the tensor of the caller, or make new ones.
 fn fill<'py>(
     py: Python<'py>,
     out: Option<Bound<'py, PyAny>>,
     goal: &Goal,
-    (dtype, shape): (DType, &[usize]),
+    (form, shape): (&Form, &[usize]),
+    threads: usize,
     read: impl FnOnce(&mut [u8]) -> bolide_base::Result<()> + Send,
 ) -> PyResult<Bound<'py, PyAny>> {
     if let Some(out) = out {
+        let Ok(dtype) = form.dtype() else {
+            return Err(PyTypeError::new_err("out is for numbers, and not for text or records. A field of records can go there"));
+        };
         let mut view = View::of(&out)?;
-        check_out(&view, dtype, shape)?;
+        check_out(&view, dtype, &[shape, &form.inner].concat())?;
         let bytes = view.bytes_mut()?;
         away(py, || read(bytes))?;
         return Ok(out);
     }
-    let memory = away(py, || {
-        let mut memory = Memory::new(dtype, shape)?;
-        read(memory.bytes_mut())?;
-        Ok(memory)
-    })?;
-    goal.give(py, memory)
+    away(py, || Values::read(form, shape, threads, read))?.give(py, goal)
 }
 
 impl Dataset {
@@ -179,15 +180,21 @@ impl Dataset {
     ) -> PyResult<Bound<'py, PyAny>> {
         let (py, array) = (key.py(), &self.array);
         let selection = Selection::of(key, &array.shape)?;
-        if !matches!(array.kind, Kind::Number(_)) {
-            if out.is_some() {
-                return Err(PyTypeError::new_err("text comes as a list, and not in a tensor"));
-            }
-            let texts = away(py, || array.texts())?;
-            return nested(py, selection.pick(&texts, &array.shape), &selection.shape);
-        }
         let rows = Rows::new(array, &selection)?;
-        fill(py, out, goal, (rows.dtype, rows.shape), |bytes| rows.read(bytes, threads))
+        match out {
+            Some(_) => fill(py, out, goal, (&array.form, rows.shape), threads, |bytes| rows.read(bytes, threads)),
+            None => away(py, || rows.values(threads))?.give(py, goal),
+        }
+    }
+
+    /// One field of the records.
+    fn field<'py>(&self, py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyAny>> {
+        if !self.array.form.fields.iter().any(|field| field.name == name) {
+            return Err(PyKeyError::new_err(format!("{} has no field with the name {name}", self.place)));
+        }
+        let fields = [&*self.fields, &[name.to_owned()]].concat();
+        let (root, array) = (self.root.clone(), self.array.field(name)?);
+        Ok(Bound::new(py, Dataset { root, array, place: self.place.clone(), fields })?.into_any())
     }
 }
 
@@ -208,19 +215,33 @@ impl Dataset {
         self.array.shape.len()
     }
 
-    /// The name of the type of the numbers, or "str" for text.
+    /// The name of the type of the numbers, or "str", "bytes" or "record".
     #[getter]
     fn dtype(&self) -> &'static str {
-        match self.array.kind {
+        match self.array.form.kind {
             Kind::Number(dtype) => dtype.name(),
+            Kind::Blobs => "bytes",
+            Kind::Record(_) => "record",
             _ => "str",
         }
+    }
+
+    /// The names of the fields of records, each of which is a `Dataset` of its own, as in `array["name"]`.
+    #[getter]
+    fn fields(&self) -> Vec<&str> {
+        self.array.form.fields.iter().map(|field| &*field.name).collect()
+    }
+
+    /// The shape of a single value. Only raw bytes and arrays in records have axes, which follow those of the array.
+    #[getter]
+    fn value_shape<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        PyTuple::new(py, &self.array.form.inner)
     }
 
     /// What the numbers are if they stand for times, such as "datetime64[ns]", which is int64 in a tensor.
     #[getter]
     fn time_type(&self) -> Option<&str> {
-        self.array.time.as_deref()
+        self.array.form.time.as_deref()
     }
 
     /// The shape of the parts that are compressed on their own.
@@ -261,11 +282,15 @@ impl Dataset {
         true
     }
 
+    /// A part of the array, or a field of its records.
     fn __getitem__<'py>(&self, key: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+        if let Ok(name) = key.cast::<PyString>() {
+            return self.field(key.py(), name.to_str()?);
+        }
         self.get(key, None, &self.root.goal, pool::available())
     }
 
-    /// Read a part, or all without an index. Text comes as lists.
+    /// Read a part, or all without an index. Text comes as lists, and records as a dict with a tensor for each field.
     ///
     /// Args:
     ///     index: what else stands in the brackets.
@@ -303,34 +328,34 @@ impl Dataset {
         threads: Option<usize>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let (array, goal) = (&self.array, self.root.goal.or(library, device)?);
-        let dtype = array.dtype()?;
         let boxes = Boxes::of(starts, &size, &array.shape)?;
         let threads = threads.unwrap_or_else(pool::available);
-        fill(starts.py(), out, &goal, (dtype, &boxes.shape), |bytes| {
+        fill(starts.py(), out, &goal, (&array.form, &boxes.shape), threads, |bytes| {
             array.read_boxes(&boxes.starts, &boxes.size, bytes, threads)
         })
     }
 
     fn __repr__(&self) -> String {
         let (shape, dtype) = (&self.array.shape, self.dtype());
+        let place = iter::once(&self.place).chain(&self.fields).map(|name| format!("{name:?}")).collect::<Vec<_>>();
         format!(
-            "<torchzarr.Dataset {:?}: shape {shape:?}, chunks {:?}, dtype {dtype}>",
-            self.place,
+            "<torchzarr.Dataset {}: shape {shape:?}, chunks {:?}, dtype {dtype}>",
+            place.join(" "),
             self.array.chunks()
         )
     }
 
     /// For another process, which opens the store again.
     fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        reduce(py, &self.root, &self.place)
+        reduce(py, &self.root, &self.place, &self.fields)
     }
 }
 
 /// What makes the same again from what was given to `open`.
-fn reduce<'py>(py: Python<'py>, root: &Root, place: &str) -> PyResult<Bound<'py, PyTuple>> {
+fn reduce<'py>(py: Python<'py>, root: &Root, place: &str, fields: &[String]) -> PyResult<Bound<'py, PyTuple>> {
     let again = py.import("torchzarr._native")?.getattr("_again")?;
     let device = root.goal.device.as_ref().map(|device| device.bind(py).str()).transpose()?;
-    (again, (&root.source, root.goal.library.name(), device, place).into_pyobject(py)?).into_pyobject(py)
+    (again, (&root.source, root.goal.library.name(), device, place, fields).into_pyobject(py)?).into_pyobject(py)
 }
 
 /// Something in a store that has come from another process.
@@ -340,16 +365,18 @@ fn _again<'py>(
     library: Library,
     device: Option<Bound<'py, PyAny>>,
     place: &str,
+    fields: Vec<String>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let root = open(source, library, device)?;
-    if place.is_empty() { Ok(root) } else { root.get_item(place) }
+    let all = if place.is_empty() { root } else { root.get_item(place)? };
+    fields.iter().try_fold(all, |array, name| array.get_item(name))
 }
 
 fn object<'py>(py: Python<'py>, root: &Arc<Root>, node: Node, place: String) -> PyResult<Bound<'py, PyAny>> {
     let root = root.clone();
     Ok(match node {
         Node::Group(group) => Bound::new(py, Group { root, group, place })?.into_any(),
-        Node::Array(array) => Bound::new(py, Dataset { root, array: *array, place })?.into_any(),
+        Node::Array(array) => Bound::new(py, Dataset { root, array: *array, place, fields: Vec::new() })?.into_any(),
     })
 }
 
@@ -458,28 +485,17 @@ impl Group {
         let arrays = self.find_all(py, &names)?;
         let selections = arrays.iter().map(|array| Selection::of(&index, &array.shape));
         let selections: Vec<_> = selections.collect::<PyResult<_>>()?;
-        let rows = arrays.iter().zip(&selections).map(|(array, selection)| match array.kind {
-            Kind::Number(_) => Rows::new(array, selection).map(Some),
-            _ => Ok(None),
-        });
+        let rows = arrays.iter().zip(&selections).map(|(array, selection)| Rows::new(array, selection));
         let rows: Vec<_> = rows.collect::<PyResult<_>>()?;
         let read = away(py, || {
-            let parts: Vec<_> =
-                rows.iter().flatten().map(|rows| (rows.array, rows.axes, &*rows.rows, rows.section)).collect();
-            let _asked = ask_all(&parts);
-            let read = rows.iter().map(|rows| rows.as_ref().map(|rows| rows.make(threads)).transpose());
-            read.collect::<bolide_base::Result<Vec<_>>>()
+            let parts = rows.iter().filter(|rows| !rows.array.form.kind.is_any_length());
+            let parts = parts.map(|rows| (rows.array, rows.axes, &*rows.rows, rows.section));
+            let _asked = ask_all(&parts.collect::<Vec<_>>());
+            rows.iter().map(|rows| rows.values(threads)).collect::<bolide_base::Result<Vec<_>>>()
         })?;
         let dict = PyDict::new(py);
-        for (((name, array), selection), memory) in names.iter().zip(&arrays).zip(&selections).zip(read) {
-            let value = match memory {
-                Some(memory) => goal.give(py, memory)?,
-                None => {
-                    let texts = away(py, || array.texts())?;
-                    nested(py, selection.pick(&texts, &array.shape), &selection.shape)?
-                }
-            };
-            dict.set_item(name, value)?;
+        for (name, values) in names.iter().zip(read) {
+            dict.set_item(name, values.give(py, &goal)?)?;
         }
         Ok(dict)
     }
@@ -498,7 +514,7 @@ impl Group {
     }
 
     fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        reduce(py, &self.root, &self.place)
+        reduce(py, &self.root, &self.place, &[])
     }
 }
 

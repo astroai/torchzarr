@@ -24,8 +24,8 @@ use crate::check;
 use crate::codec::{Desk, Press};
 use crate::codecs::Codecs;
 use crate::error::{damaged, unsupported};
+use crate::form::Form;
 use crate::kind::Kind;
-use crate::numbers::swap;
 
 /// One read keeps at most so many shards open.
 const MOST_OPEN: usize = 64;
@@ -41,8 +41,8 @@ pub struct Sharding {
     starts_with_table: bool,
     /// The bytes of a value that nobody wrote.
     fill: Vec<u8>,
-    /// Bytes of what is swapped in another order of bytes.
-    unit: usize,
+    /// What each value is, and whether the numbers in it have another order of bytes.
+    form: Form,
 }
 
 /// How the shards of an array look.
@@ -106,13 +106,13 @@ impl std::fmt::Debug for Shards {
 
 impl Sharding {
     /// For chunks with so many axes and values of this kind.
-    pub fn parse(about: &Value, axes: usize, kind: &Kind, fill: &[u8]) -> Result<Sharding> {
+    pub fn parse(about: &Value, axes: usize, form: &Form, fill: &[u8]) -> Result<Sharding> {
         let chunk = lengths(about.get("chunk_shape"))?;
         let bytes = chunk.iter().try_fold(fill.len().max(1), |all, &length| all.checked_mul(length));
         if chunk.len() != axes || !bytes.is_some_and(|bytes| (1..=isize::MAX as usize).contains(&bytes)) {
             return Err(damaged!("the chunks of a shard have the shape {chunk:?}"));
         }
-        let number = Kind::Number(DType::UInt64);
+        let number = Form::from(Kind::Number(DType::UInt64));
         let index = Codecs::version_3(list(about.get("index_codecs")), 1, &number, &[0; 8])?;
         if !index.is_plain() {
             return Err(unsupported!("the tables of shards are compressed"));
@@ -122,8 +122,9 @@ impl Sharding {
             Some("end") | None => false,
             Some(other) => return Err(unsupported!("the tables of shards are at the {other}")),
         };
-        let codecs = Codecs::version_3(list(about.get("codecs")), axes, kind, fill)?;
-        Ok(Sharding { chunk, codecs, index, starts_with_table, fill: fill.to_vec(), unit: kind.unit() })
+        let codecs = Codecs::version_3(list(about.get("codecs")), axes, form, fill)?;
+        let form = form.clone().with_order(codecs.is_swapped);
+        Ok(Sharding { chunk, codecs, index, starts_with_table, fill: fill.to_vec(), form })
     }
 
     /// How many chunks a shard of this shape has along each axis.
@@ -205,9 +206,7 @@ impl Sharding {
                 if found != values.len() {
                     return Err(damaged!("a chunk has {found} bytes, and should have {}", values.len()));
                 }
-                if self.codecs.is_swapped {
-                    swap(&mut values, self.unit);
-                }
+                self.form.swap(&mut values);
             }
             scatter(&values, 0, &block, Encoding::Plain { size, swapped: None }, out)?;
         }
@@ -224,9 +223,7 @@ impl Sharding {
             if values.chunks(size).all(|value| value == self.fill) {
                 return Ok(None);
             }
-            if self.codecs.is_swapped {
-                swap(&mut values, self.unit);
-            }
+            self.form.swap(&mut values);
             let mut packed = Buffer::default();
             let size = Press::with(|press| self.codecs.encode(press, &values, &self.chunk, &mut packed))?;
             packed.sized(size)?;

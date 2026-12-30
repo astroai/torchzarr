@@ -34,7 +34,13 @@ class Dataset:
     def ndim(self) -> int: ...
     @property
     def dtype(self) -> str:
-        """The name of the type of the numbers, or "str" for texts."""
+        """The name of the type of the numbers, or "str", "bytes" or "record"."""
+    @property
+    def fields(self) -> list[str]:
+        """The names of the fields of records, each of which is a `Dataset` of its own, as in `array["name"]`."""
+    @property
+    def value_shape(self) -> tuple[int, ...]:
+        """The shape of a single value. Only raw bytes and arrays in records have axes, which follow those of the array."""
     @property
     def time_type(self) -> str | None:
         """What the numbers are if they stand for times, such as "datetime64[ns]", which is int64 in a tensor."""
@@ -61,7 +67,10 @@ class Dataset:
         device: Any = None,
         threads: int | None = None,
     ) -> Any:
-        """Read a part, or all without an index, with other choices than those of `open`."""
+        """Read a part, or all without an index, with other choices than those of `open`.
+
+        Text comes as lists, and records as a dict with a tensor for each field.
+        """
     def crops(
         self,
         starts: Any,

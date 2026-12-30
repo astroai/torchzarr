@@ -1,12 +1,13 @@
 //! What the values of an array are.
 
 use bolide_base::{DType, Result};
+use half::{bf16, f16};
 use serde_json::Value;
 
 use crate::error::{argument, damaged, unsupported};
 
 /// The types of numbers that Zarr has.
-const NUMBERS: [DType; 14] = [
+const NUMBERS: [DType; 15] = [
     DType::Bool,
     DType::Int8,
     DType::Int16,
@@ -17,6 +18,7 @@ const NUMBERS: [DType; 14] = [
     DType::UInt32,
     DType::UInt64,
     DType::Float16,
+    DType::BFloat16,
     DType::Float32,
     DType::Float64,
     DType::Complex64,
@@ -32,6 +34,10 @@ pub enum Kind {
     Bytes(usize),
     /// Text of any length.
     Text,
+    /// Bytes of any length.
+    Blobs,
+    /// Several values of other kinds, which have so many bytes together.
+    Record(usize),
 }
 
 impl Kind {
@@ -84,6 +90,7 @@ impl Kind {
             Some("fixed_length_utf32") => Kind::Letters(length()?.div_ceil(4)),
             Some("null_terminated_bytes") => Kind::Bytes(length()?),
             Some("string") => Kind::Text,
+            Some("bytes" | "variable_length_bytes") => Kind::Blobs,
             _ => Kind::Number(number.ok_or_else(|| unsupported!("there is no type {about}"))?),
         })
     }
@@ -91,6 +98,8 @@ impl Kind {
     pub fn dtype(self) -> Result<DType> {
         match self {
             Kind::Number(dtype) => Ok(dtype),
+            Kind::Record(_) => Err(argument!("these are records, each field of which has a type of its own")),
+            Kind::Blobs => Err(argument!("these are bytes of any length, which tensors cannot have")),
             _ => Err(argument!("this is text, which tensors cannot have")),
         }
     }
@@ -100,8 +109,8 @@ impl Kind {
         match self {
             Kind::Number(dtype) => Some(dtype.size()),
             Kind::Letters(n) => Some(4 * n),
-            Kind::Bytes(n) => Some(n),
-            Kind::Text => None,
+            Kind::Bytes(n) | Kind::Record(n) => Some(n),
+            Kind::Text | Kind::Blobs => None,
         }
     }
 
@@ -112,6 +121,11 @@ impl Kind {
             Kind::Letters(_) => 4,
             _ => 1,
         }
+    }
+
+    /// Whether every value has a length of its own.
+    pub fn is_any_length(self) -> bool {
+        matches!(self, Kind::Text | Kind::Blobs)
     }
 
     /// The bytes of the value that chunks have which nobody wrote.
@@ -126,6 +140,18 @@ impl Kind {
                     let mut letters: Vec<_> = text.chars().flat_map(|letter| u32::from(letter).to_ne_bytes()).collect();
                     letters.resize(size, 0);
                     Ok(letters)
+                }
+                _ if self == Kind::Blobs
+                    && let Some(bytes) = bytes_of(value) =>
+                {
+                    Ok(bytes)
+                }
+                _ if self == Kind::Bytes(size)
+                    && let Some(mut bytes) = bytes_of(value)
+                    && bytes.len() <= size =>
+                {
+                    bytes.resize(size, 0);
+                    Ok(bytes)
                 }
                 _ => Err(unsupported!("empty text is {value}")),
             };
@@ -144,7 +170,8 @@ impl Kind {
                 match dtype.unit() {
                     4 => Some(f64::from(f32::from_bits(bits.try_into().ok()?))),
                     8 => Some(f64::from_bits(bits)),
-                    _ => (bits & 0x7c00 == 0x7c00 && bits & 0x3ff != 0).then_some(f64::NAN),
+                    _ if dtype == DType::BFloat16 => Some(bf16::from_bits(bits.try_into().ok()?).to_f64()),
+                    _ => Some(f16::from_bits(bits.try_into().ok()?).to_f64()),
                 }
             }
             None => value.as_f64(),
@@ -163,7 +190,8 @@ impl Kind {
             whole.or_else(float).or(value.as_bool().map(i128::from))
         };
         let bytes = match dtype {
-            DType::Float16 => float(value).map(|x| half(x).to_ne_bytes().to_vec()),
+            DType::Float16 => float(value).map(|x| f16::from_f64(x).to_ne_bytes().to_vec()),
+            DType::BFloat16 => float(value).map(|x| bf16::from_f64(x).to_ne_bytes().to_vec()),
             DType::Float32 => float(value).map(|x| (x as f32).to_ne_bytes().to_vec()),
             DType::Float64 => float(value).map(|x| x.to_ne_bytes().to_vec()),
             DType::Complex64 => pair().map(|(re, im)| [(re as f32).to_ne_bytes(), (im as f32).to_ne_bytes()].concat()),
@@ -177,7 +205,6 @@ impl Kind {
             DType::UInt32 => whole().and_then(|x| u32::try_from(x).ok()).map(|x| x.to_ne_bytes().to_vec()),
             DType::Int64 => whole().and_then(|x| i64::try_from(x).ok()).map(|x| x.to_ne_bytes().to_vec()),
             DType::UInt64 => whole().and_then(|x| u64::try_from(x).ok()).map(|x| x.to_ne_bytes().to_vec()),
-            _ => None,
         };
         bytes.ok_or_else(wrong)
     }
@@ -204,55 +231,51 @@ pub fn time(about: &Value) -> Option<(Value, String)> {
     is_known.then(|| ("int64".into(), format!("{name}[{factor}{unit}]")))
 }
 
-/// The bits of the closest number with 16 of them.
-fn half(number: f64) -> u16 {
-    let sign = u16::from(number.is_sign_negative()) << 15;
-    let number = number.abs();
-    let bits = match number {
-        _ if number.is_nan() => 0x7e00,
-        // Everything from here on is closer to the next power of two, which is infinite.
-        65520.0.. => 0x7c00,
-        _ => {
-            let exponent = ((number.to_bits() >> 52) as i32 - 1023).max(-14);
-            // Ten digits follow the first one. Below 2^-14, there is no first one.
-            let digits = (number * 2_f64.powi(10 - exponent)).round_ties_even() as u16;
-            // If they are rounded up to 2048, that is the next exponent.
-            digits + ((exponent + 14) as u16 * 1024)
+/// Bytes that a description has as text, four letters for three of them, or as a list of numbers.
+pub fn bytes_of(value: &Value) -> Option<Vec<u8>> {
+    if let Some(numbers) = value.as_array() {
+        return numbers.iter().map(|number| u8::try_from(number.as_u64()?).ok()).collect();
+    }
+    let text = value.as_str()?.trim_end_matches('=');
+    let mut bytes = Vec::with_capacity(text.len() / 4 * 3 + 2);
+    for letters in text.as_bytes().chunks(4) {
+        let mut bits = 0_u32;
+        for letter in letters {
+            bits = bits << 6 | LETTERS.iter().position(|other| other == letter)? as u32;
         }
-    };
-    sign | bits
+        let count = letters.len() * 6 / 8;
+        bits <<= 24 - 6 * letters.len();
+        bytes.extend_from_slice(&bits.to_be_bytes()[1..1 + count]);
+    }
+    Some(bytes)
 }
 
-/// What 16 bits mean as a number.
-#[cfg(any(test, feature = "python"))]
-pub fn from_half(bits: u16) -> f64 {
-    let (exponent, digits) = (i32::from(bits >> 10 & 31), f64::from(bits & 1023));
-    let size = match exponent {
-        31 if digits == 0.0 => f64::INFINITY,
-        31 => f64::NAN,
-        0 => digits * 2_f64.powi(-24),
-        _ => (1024.0 + digits) * 2_f64.powi(exponent - 25),
-    };
-    if bits >> 15 == 1 { -size } else { size }
+/// The same the other way around.
+pub fn text_of(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for some in bytes.chunks(3) {
+        let bits = some.iter().fold(0, |bits, &byte| bits << 8 | u32::from(byte)) << (8 * (3 - some.len()));
+        for i in 0..4 {
+            text.push(if i <= some.len() { LETTERS[(bits >> (18 - 6 * i)) as usize & 63].into() } else { '=' });
+        }
+    }
+    text
 }
+
+const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn numbers_of_16_bits() {
-        for bits in 0..0x7c00 {
-            assert_eq!(half(from_half(bits)), bits);
-            assert_eq!(half(-from_half(bits)), bits | 1 << 15);
-            // Half way to the next one, the even one wins.
-            let next = if bits == 0x7bff { 65536.0 } else { from_half(bits + 1) };
-            let middle = (from_half(bits) + next) / 2.0;
-            assert_eq!(half(middle), bits + (bits & 1));
-            assert_eq!(half(middle.next_down()), bits);
-            assert_eq!(half(middle.next_up()), bits + 1);
+    fn bytes_as_text() {
+        for (bytes, text) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob~\x7f", "Zm9vYn5/")] {
+            assert_eq!(text_of(bytes.as_bytes()), text);
+            assert_eq!(bytes_of(&text.into()).unwrap(), bytes.as_bytes());
         }
-        assert_eq!(half(f64::INFINITY), 0x7c00);
-        assert_eq!(half(f64::NAN), 0x7e00);
+        assert_eq!(bytes_of(&serde_json::json!([1, 255])), Some(vec![1, 255]));
+        assert_eq!(bytes_of(&"a b".into()), None);
+        assert_eq!(bytes_of(&serde_json::json!([256])), None);
     }
 }

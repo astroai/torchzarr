@@ -25,6 +25,7 @@ mod error;
 mod exact;
 mod far;
 mod filter;
+mod form;
 mod group;
 mod kept;
 mod kind;
@@ -36,6 +37,7 @@ mod read;
 
 pub use array::Array;
 pub use boxes::ask_all;
+pub use form::{Field, Form};
 pub use group::{Group, Node};
 pub use kind::Kind;
 pub use read::Span;

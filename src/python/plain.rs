@@ -1,10 +1,11 @@
 //! What descriptions hold, as objects of Python.
 
 use bolide_base::DType;
+use half::{bf16, f16};
 use pyo3::prelude::*;
-use pyo3::types::{PyComplex, PyDict, PyList};
+use pyo3::types::{PyBytes, PyComplex, PyDict, PyList};
 
-use crate::{Array, Kind, Map, Value};
+use crate::{Array, Form, Kind, Map, Value};
 
 pub fn dictionary<'py>(py: Python<'py>, map: &Map) -> PyResult<Bound<'py, PyDict>> {
     let made = PyDict::new(py);
@@ -32,18 +33,35 @@ fn object<'py>(py: Python<'py>, value: &Value) -> PyResult<Bound<'py, PyAny>> {
     })
 }
 
-/// The number that chunks have which nobody wrote, exactly as it is in a tensor, or None if the file does not say.
+/// The value that chunks have which nobody wrote, exactly as it is in a tensor, or None if the file does not say.
 pub fn fill<'py>(py: Python<'py>, array: &Array) -> PyResult<Bound<'py, PyAny>> {
-    let Some(bytes) = array.fill() else { return Ok(py.None().into_bound(py)) };
-    let Kind::Number(dtype) = array.kind else {
-        let text = match array.kind {
-            Kind::Letters(_) => {
-                let letters = bytes.as_chunks().0.iter().map(|&letter| u32::from_ne_bytes(letter));
-                letters.take_while(|&letter| letter != 0).filter_map(char::from_u32).collect()
+    match array.fill() {
+        Some(bytes) => value(py, &array.form, &bytes),
+        None => Ok(py.None().into_bound(py)),
+    }
+}
+
+/// One value with these bytes.
+fn value<'py>(py: Python<'py>, form: &Form, bytes: &[u8]) -> PyResult<Bound<'py, PyAny>> {
+    if !form.inner.is_empty() {
+        // Raw bytes, and fields with several numbers.
+        let size = bytes.len() / form.count().max(1);
+        let one = Form { inner: Vec::new(), ..form.clone() };
+        let values: PyResult<Vec<_>> = bytes.chunks(size.max(1)).map(|bytes| value(py, &one, bytes)).collect();
+        return Ok(PyList::new(py, values?)?.into_any());
+    }
+    let dtype = match form.kind {
+        Kind::Number(dtype) => dtype,
+        Kind::Blobs => return Ok(PyBytes::new(py, bytes).into_any()),
+        Kind::Text => return Ok(String::from_utf8_lossy(bytes).into_pyobject(py)?.into_any()),
+        Kind::Letters(_) | Kind::Bytes(_) => return Ok(form.text(bytes).into_pyobject(py)?.into_any()),
+        Kind::Record(_) => {
+            let made = PyDict::new(py);
+            for field in &*form.fields {
+                made.set_item(&field.name, value(py, &field.form, &bytes[field.bytes()])?)?;
             }
-            _ => String::from_utf8_lossy(&bytes).trim_end_matches('\0').to_owned(),
-        };
-        return Ok(text.into_pyobject(py)?.into_any());
+            return Ok(made.into_any());
+        }
     };
     macro_rules! number {
         ($type:ty, $at:expr) => {
@@ -62,11 +80,11 @@ pub fn fill<'py>(py: Python<'py>, array: &Array) -> PyResult<Bound<'py, PyAny>> 
         DType::UInt16 => number!(u16, 0).into_pyobject(py)?.into_any(),
         DType::UInt32 => number!(u32, 0).into_pyobject(py)?.into_any(),
         DType::UInt64 => number!(u64, 0).into_pyobject(py)?.into_any(),
-        DType::Float16 => crate::kind::from_half(number!(u16, 0)).into_pyobject(py)?.into_any(),
+        DType::Float16 => f16::from_bits(number!(u16, 0)).to_f64().into_pyobject(py)?.into_any(),
+        DType::BFloat16 => bf16::from_bits(number!(u16, 0)).to_f64().into_pyobject(py)?.into_any(),
         DType::Float32 => f64::from(number!(f32, 0)).into_pyobject(py)?.into_any(),
         DType::Float64 => number!(f64, 0).into_pyobject(py)?.into_any(),
         DType::Complex64 => PyComplex::from_doubles(py, number!(f32, 0).into(), number!(f32, 1).into()).into_any(),
         DType::Complex128 => PyComplex::from_doubles(py, number!(f64, 0), number!(f64, 1)).into_any(),
-        DType::BFloat16 => py.None().into_bound(py),
     })
 }

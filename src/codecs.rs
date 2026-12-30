@@ -12,6 +12,7 @@ use crate::chunk::{Chunk, Sharding};
 use crate::codec::{Codec, Desk, Layout, PART, Press};
 use crate::error::{damaged, unsupported};
 use crate::filter::Filter;
+use crate::form::Form;
 use crate::kind::Kind;
 use crate::numbers::Numbers;
 
@@ -58,10 +59,10 @@ struct Chain {
 }
 
 impl Chain {
-    fn new(axes: usize, kind: &Kind, is_swapped: bool) -> Chain {
-        let numbers = kind.dtype().ok().map(Numbers::here);
-        let numbers = numbers.map(|numbers| Numbers { is_big: numbers.is_big != is_swapped, ..numbers });
-        Chain { steps: Vec::new(), axes, size: kind.size(), numbers }
+    fn new(axes: usize, form: &Form) -> Chain {
+        let numbers = form.dtype().ok().filter(|_| form.inner.is_empty()).map(Numbers::here);
+        let numbers = numbers.map(|numbers| Numbers { is_big: numbers.is_big != form.is_swapped, ..numbers });
+        Chain { steps: Vec::new(), axes, size: form.size(), numbers }
     }
 
     fn order(&mut self, order: Vec<usize>) -> Result<()> {
@@ -132,22 +133,22 @@ impl Codecs {
         compressor: Option<&Value>,
         axes: usize,
         is_reversed: bool,
-        (kind, is_swapped): (&Kind, bool),
+        form: &Form,
     ) -> Result<Codecs> {
-        let mut chain = Chain::new(axes, kind, is_swapped);
+        let mut chain = Chain::new(axes, form);
         if is_reversed && axes > 1 {
             chain.order((0..axes).rev().collect())?;
         }
         for about in filters.iter().chain(compressor.filter(|about| !about.is_null())) {
             chain.numcodecs(about.get("id").and_then(Value::as_str).unwrap_or_default(), about, 4)?;
         }
-        Ok(chain.done(is_swapped))
+        Ok(chain.done(form.is_swapped))
     }
 
     /// The same of version 3. Where nobody wrote anything, there is the value `fill`.
-    pub fn version_3(list: &[Value], axes: usize, kind: &Kind, fill: &[u8]) -> Result<Codecs> {
+    pub fn version_3(list: &[Value], axes: usize, form: &Form, fill: &[u8]) -> Result<Codecs> {
         let (mut fill, mut chain, mut is_swapped, mut has_bytes) =
-            (fill.to_vec(), Chain::new(axes, kind, false), false, false);
+            (fill.to_vec(), Chain::new(axes, form), false, false);
         let nothing = Value::Null;
         for step in list {
             // A step without settings can be just its name.
@@ -157,7 +158,7 @@ impl Codecs {
             let theirs = name.strip_prefix("numcodecs.").unwrap_or(name);
             let is_filter = matches!(name, "transpose" | "scale_offset" | "cast_value") || Filter::is_known(theirs);
             let codec = Codec::named(theirs, about, 1, None);
-            let takes_numbers = matches!(name, "bytes" | "vlen-utf8" | "sharding_indexed")
+            let takes_numbers = matches!(name, "bytes" | "vlen-utf8" | "vlen-bytes" | "sharding_indexed")
                 || codec.as_ref().is_some_and(Codec::takes_numbers);
             match has_bytes {
                 true if is_filter || takes_numbers => {
@@ -175,7 +176,7 @@ impl Codecs {
                 "transpose" => chain.order(order(about.get("order"), chain.axes)?)?,
                 "scale_offset" => fill = chain.filter_and(Filter::scale_offset(about, chain.numbers)?, &fill)?,
                 "cast_value" => fill = chain.filter_and(Filter::cast_value(about, chain.numbers)?, &fill)?,
-                "bytes" if *kind != Kind::Text => {
+                "bytes" if !form.kind.is_any_length() => {
                     let is_big = about.get("endian").and_then(Value::as_str).map(|order| order == "big");
                     if is_big.is_some_and(|is_big| is_big != cfg!(target_endian = "big")) {
                         // It is the last type that has this order.
@@ -189,13 +190,16 @@ impl Codecs {
                         }
                     }
                 }
-                "vlen-utf8" if *kind == Kind::Text => {}
+                "vlen-utf8" if form.kind == Kind::Text => {}
+                "vlen-bytes" if form.kind == Kind::Blobs => {}
                 "sharding_indexed" => {
-                    let kind = match (chain.numbers, kind) {
-                        (Some(numbers), Kind::Number(_)) => &Kind::Number(numbers.dtype),
-                        _ => kind,
+                    let form = match (chain.numbers, form.kind) {
+                        (Some(numbers), Kind::Number(dtype)) if numbers.dtype != dtype => {
+                            &Form::from(Kind::Number(numbers.dtype))
+                        }
+                        _ => form,
                     };
-                    chain.steps.push(Step::Shards(Box::new(Sharding::parse(about, chain.axes, kind, &fill)?)));
+                    chain.steps.push(Step::Shards(Box::new(Sharding::parse(about, chain.axes, form, &fill)?)));
                 }
                 _ => {
                     let size = chain.size.unwrap_or(1);

@@ -56,7 +56,7 @@ impl Array {
         };
         let Some(far) = &self.far else { return read(jobs) };
         // A server gets the questions of many boxes at once. The answers stay for as long as these boxes need them.
-        let window = ahead::window(self.size()? * self.chunks().iter().product::<usize>());
+        let window = ahead::window(self.stored * self.chunks().iter().product::<usize>());
         let mut jobs = jobs.into_iter().peekable();
         while jobs.peek().is_some() {
             let (mut some, mut places) = (Vec::new(), Vec::new());

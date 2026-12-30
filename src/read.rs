@@ -9,18 +9,17 @@ use std::sync::Arc;
 
 use bolide_base::slow::{WINDOW, is_slow, may_be_very_slow, wait_for_all};
 use bolide_base::steady::steady_by;
-use bolide_base::{DType, Element, Result, Version, pool};
+use bolide_base::{Element, Result, Version, pool};
 use bolide_far::Asked;
 use bolide_gather::{Block, Encoding, Gather, Goal, Origin, each_part, meanwhile, past_the_cache};
 
+use crate::Array;
 use crate::ahead::{self, Ahead};
 use crate::chunk::{Chunk, FAR, Opened};
 use crate::codec::{Codec, Desk, Layout, MOST_KEPT, PART, Room, fetch};
 use crate::error::{argument, damaged, unsupported};
 use crate::kept::Found;
-use crate::numbers::swap;
 use crate::part::{self, Cursor, Part, Run, Source, Target, Values, Wanted};
-use crate::{Array, Kind};
 
 /// With more tasks than this for each thread, it is worth to find out first how slow the files are, and it does not matter
 /// that some threads get one more.
@@ -161,7 +160,7 @@ impl Array {
     /// What comes from a server is only there for as long as somebody has the answer.
     pub fn ask(&self) -> Vec<Asked> {
         // Nobody knows how long text is, but chunks of it are short.
-        let bytes = self.size().map_or(0, |size| size * self.chunks.iter().product::<usize>());
+        let bytes = self.size().map_or(0, |_| self.stored * self.chunks.iter().product::<usize>());
         let (places, opened) = (self.places().take(ahead::window(bytes)), Opened::default());
         if let Some(far) = &self.far {
             let asked = self.ask_for(far, &places.collect::<Vec<_>>(), &opened);
@@ -210,7 +209,15 @@ impl Array {
         if let Some(row) = rows.iter().find(|&&row| row >= count) {
             return Err(argument!("{}: there is no row {row}, because there are {count}", self.path().display()));
         }
-        Ok(Read { array: self, axes, rows, section, size: self.size()?, opened: Opened::default() })
+        Ok(Read {
+            array: self,
+            axes,
+            rows,
+            section,
+            size: self.stored,
+            out_size: self.size()?,
+            opened: Opened::default(),
+        })
     }
 }
 
@@ -220,14 +227,15 @@ struct Read<'a> {
     axes: usize,
     rows: &'a [u64],
     section: &'a [Span],
-    /// Bytes of a value.
+    /// Bytes of a value in a chunk, and in the result.
     size: usize,
+    out_size: usize,
     opened: Opened,
 }
 
 impl Read<'_> {
     fn all(&mut self, out: &mut [u8], threads: usize) -> Result<()> {
-        let row_bytes = self.size * self.section.iter().map(|span| span.count).product::<usize>();
+        let row_bytes = self.out_size * self.section.iter().map(|span| span.count).product::<usize>();
         if out.len() != self.rows.len() * row_bytes {
             return Err(argument!("{} bytes do not fit into {}", self.rows.len() * row_bytes, out.len()));
         }
@@ -477,7 +485,7 @@ impl Read<'_> {
         let mut target = Target {
             rows: &rows,
             outs: &mut outs,
-            row_bytes: section.iter().map(|span| span.count).product::<usize>() * self.size,
+            row_bytes: section.iter().map(|span| span.count).product::<usize>() * self.out_size,
         };
         let part = |trailing: &[usize]| self.part([&*place, trailing].concat(), &section, &wanted);
         let places = chunks_of(&section, &array.chunks[self.axes..]);
@@ -511,14 +519,9 @@ impl Read<'_> {
             }
             Ok(())
         })?;
-        let unit = array.kind.unit();
-        if array.codecs.is_swapped && unit > 1 {
-            outs.iter_mut().for_each(|out| swap(out, unit));
-        }
-        // Tensors of booleans hold nothing but 0 and 1.
-        if array.kind == Kind::Number(DType::Bool) {
-            let values = outs.iter_mut().flat_map(|out| out.iter_mut());
-            values.for_each(|value| *value = u8::from(*value != 0));
+        for out in &mut outs {
+            array.form.swap(out);
+            array.form.tidy(out);
         }
         Ok(())
     }
@@ -529,7 +532,7 @@ impl Read<'_> {
         let first = runs.first().map_or(0, |run| run.from);
         let last = runs.last().map_or(0, |run| run.from + run.size);
         let row_bytes = self.array.chunks[self.axes..].iter().product::<usize>() * self.size;
-        let out_bytes = section.iter().map(|span| span.count).product::<usize>() * self.size;
+        let out_bytes = section.iter().map(|span| span.count).product::<usize>() * self.out_size;
         Part {
             kept: &self.array.kept,
             number: self.array.number(&place),
@@ -601,7 +604,8 @@ impl Read<'_> {
         let codecs = &self.array.codecs;
         // If it is wanted as a whole, that is read first. For a small chunk without compression, that is quicker than to look
         // for the values of every row.
-        let is_quicker = part.chunk_bytes <= SMALL && !part.takes_all && !part.is_small(part.chunk_bytes);
+        let is_field = self.size != self.out_size;
+        let is_quicker = part.chunk_bytes <= SMALL && !part.takes_all && !part.is_small(part.chunk_bytes) || is_field;
         let is_whole = codecs.wants_whole(chunk) || codecs.codec == Codec::Nothing && (is_quicker || target.is_none());
         let mut packed = Some(packed);
         // What has come from a server is in memory already.
@@ -684,9 +688,9 @@ impl Read<'_> {
     /// chunk.
     fn runs(&self, section: &[Span], place: &[usize]) -> Vec<Run> {
         let chunks = &self.array.chunks[self.axes..];
-        let mut runs = vec![Run { from: 0, to: 0, size: self.size }];
+        let mut runs = vec![Run { from: self.array.start, to: 0, size: self.out_size }];
         // Bytes from one place of an axis to the next, in the chunk and in the result.
-        let (mut near, mut far) = (self.size, self.size);
+        let (mut near, mut far) = (self.size, self.out_size);
         for axis in (0..section.len()).rev() {
             let (range, inner) = section[axis].inside(place[axis], chunks[axis]);
             let is_run = |run: &Run| run.size == near && near == far;

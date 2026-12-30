@@ -49,7 +49,8 @@ impl Filter {
         let missing = || damaged!("the filter {name} does not say what its values are");
         let named = |key: &str| about.get(key).and_then(Value::as_str).map(Numbers::named).transpose();
         let values = named(if name == "astype" { "decode_dtype" } else { "dtype" })?;
-        let values = values.or(numbers).ok_or_else(missing)?;
+        let values = values.or(numbers).or((name == "packbits").then(|| Numbers::here(DType::Bool)));
+        let values = values.ok_or_else(missing)?;
         let stored = named(if name == "astype" { "encode_dtype" } else { "astype" })?.unwrap_or(values);
         let number = |key: &str| match about.get(key) {
             Some(number) if number.is_number() => Ok(number.clone()),

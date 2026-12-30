@@ -125,14 +125,18 @@ impl Selection {
         }
     }
 
-    /// The wanted ones of all values of an array of this shape.
-    pub fn pick<T: Clone>(&self, values: &[T], lens: &[usize]) -> Vec<T> {
-        let mut rows = vec![0];
+    /// The same with a row for every value.
+    pub fn values(&self, lens: &[usize]) -> PyResult<Vec<u64>> {
+        if self.shape.iter().try_fold(1, |all: usize, &count| all.checked_mul(count)).is_none_or(|all| all > MOST_ROWS)
+        {
+            return Err(PyIndexError::new_err("this is too much text for one read"));
+        }
+        let mut values = vec![0];
         for (axis, &len) in lens.iter().enumerate() {
             let places = self.places(axis);
-            rows = rows.iter().flat_map(|row| places.iter().map(move |place| row * len + *place as usize)).collect();
+            values = values.iter().flat_map(|row| places.iter().map(move |place| row * len as u64 + place)).collect();
         }
-        rows.into_iter().map(|row| values[row].clone()).collect()
+        Ok(values)
     }
 }
 

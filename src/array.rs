@@ -1,21 +1,23 @@
 //! Descriptions of arrays: shapes, chunks, types and names of the axes.
 
+use std::collections::BTreeMap;
 use std::iter;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bolide_base::steady::steady;
-use bolide_base::{DType, Error, Result};
+use bolide_base::{DType, Error, Result, pool};
 use serde_json::Value;
 
 use crate::Map;
-use crate::chunk::{Chunk, Opened, Sharding, Shards, next, places};
+use crate::chunk::{Chunk, Opened, Sharding, Shards, places};
 use crate::codec::{Desk, Room};
 use crate::codecs::Codecs;
-use crate::error::{damaged, unsupported};
+use crate::error::{argument, damaged, unsupported};
 use crate::far::Files;
+use crate::form::Form;
 use crate::kept::Kept;
-use crate::kind::{self, Kind};
+use crate::kind::Kind;
 use crate::read::Span;
 
 /// Neither more bytes nor more pieces of text than these are the names of something.
@@ -26,9 +28,8 @@ const MOST_TEXTS: usize = 1 << 23;
 pub struct Array {
     path: PathBuf,
     pub shape: Vec<usize>,
-    pub kind: Kind,
-    /// If the numbers are times or durations, what these are, such as `datetime64[ns]`.
-    pub time: Option<String>,
+    /// What each value is.
+    pub form: Form,
     /// The names of the axes, if the file has them.
     pub dimensions: Vec<String>,
     pub attributes: Map,
@@ -40,6 +41,10 @@ pub struct Array {
     prefix: &'static str,
     separator: char,
     pub(crate) codecs: Codecs,
+    /// The bytes of a value in a chunk, and the first of them that is wanted. If this is a field of an array of records,
+    /// a chunk still has whole records.
+    pub(crate) stored: usize,
+    pub(crate) start: usize,
     /// The bytes of one value in chunks that nobody wrote.
     pub(crate) fill: Vec<u8>,
     /// Whether the file says so, or only we do.
@@ -51,28 +56,27 @@ pub struct Array {
 
 impl Array {
     pub(crate) fn version_2(path: &Path, about: &Value, attributes: Map) -> Result<Array> {
-        let (whole, time) = times(about.get("dtype"));
-        let name = whole.as_ref().or(about.get("dtype")).and_then(Value::as_str);
-        let name = name.ok_or_else(|| unsupported!("the values have the type {:?}", about.get("dtype")))?;
-        let (kind, is_swapped) = Kind::version_2(name)?;
+        let mut form = Form::version_2(about.get("dtype").unwrap_or(&Value::Null))?;
         // The way in which text of any length is written counts as a filter.
-        let filters = about.get("filters").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
-        let is_text = |filter: &Value| filter.get("id").and_then(Value::as_str) == Some("vlen-utf8");
-        let filters = match (kind, filters) {
-            (Kind::Text, [filter]) if is_text(filter) => &[],
-            (Kind::Text, _) => return Err(unsupported!("the array holds objects of Python")),
-            _ => filters,
-        };
+        let mut filters = list(about.get("filters"));
+        if form.kind == Kind::Text {
+            let Some((first, rest)) = filters.split_first() else {
+                return Err(unsupported!("the array holds objects of Python"));
+            };
+            form.kind = match first.get("id").and_then(Value::as_str) {
+                Some("vlen-utf8") => Kind::Text,
+                Some("vlen-bytes") => Kind::Blobs,
+                _ => return Err(unsupported!("the array holds objects of Python")),
+            };
+            filters = rest;
+        }
         let shape = lengths(about.get("shape"))?;
         let is_reversed = about.get("order").and_then(Value::as_str) == Some("F");
-        let codecs =
-            Codecs::version_2(filters, about.get("compressor"), shape.len(), is_reversed, (&kind, is_swapped))?;
+        let codecs = Codecs::version_2(filters, about.get("compressor"), shape.len(), is_reversed, &form)?;
         let dimensions = attributes.get("_ARRAY_DIMENSIONS").and_then(Value::as_array);
         Array {
             path: path.to_owned(),
             shape,
-            kind,
-            time,
             dimensions: dimensions.map(|names| texts(names)).unwrap_or_default(),
             attributes,
             chunks: lengths(about.get("chunks"))?,
@@ -84,7 +88,10 @@ impl Array {
             },
             codecs,
             has_fill: about.get("fill_value").is_some_and(|value| !value.is_null()),
-            fill: kind.fill(about.get("fill_value").unwrap_or(&Value::Null))?,
+            fill: form.fill(about.get("fill_value").unwrap_or(&Value::Null))?,
+            stored: form.size().unwrap_or(1),
+            start: 0,
+            form,
             kept: Arc::default(),
             far: None,
         }
@@ -100,24 +107,23 @@ impl Array {
         if about.get("storage_transformers").and_then(Value::as_array).is_some_and(has_transformers) {
             return Err(unsupported!("chunks are stored in a way of their own"));
         }
-        let (whole, time) = times(about.get("data_type"));
-        let kind = Kind::version_3(whole.as_ref().or(about.get("data_type")).unwrap_or(&Value::Null))?;
+        let form = Form::version_3(about.get("data_type").unwrap_or(&Value::Null))?;
         let shape = lengths(about.get("shape"))?;
         let mut chunks = lengths(about.pointer("/chunk_grid/configuration/chunk_shape"))?;
-        let fill = kind.fill(about.get("fill_value").unwrap_or(&Value::Null))?;
+        let fill = form.fill(about.get("fill_value").unwrap_or(&Value::Null))?;
         // Text of any length has no bytes that a chunk could be filled with.
-        let filler = if kind == Kind::Text { &[] } else { &*fill };
+        let filler = if form.kind.is_any_length() { &[] } else { &*fill };
         let mut shards = None;
         let codecs = match list(about.get("codecs")) {
             [shard] if shard.get("name").and_then(Value::as_str) == Some("sharding_indexed") => {
                 let about = shard.get("configuration").unwrap_or(&Value::Null);
-                let sharding = Sharding::parse(about, shape.len(), &kind, filler)?;
+                let sharding = Sharding::parse(about, shape.len(), &form, filler)?;
                 let (inner, codecs) = (sharding.chunk.clone(), sharding.codecs.clone());
                 shards = Some(Arc::new(Shards::new(sharding, &shape, &chunks)?));
                 chunks = inner;
                 codecs
             }
-            list => Codecs::version_3(list, shape.len(), &kind, filler)?,
+            list => Codecs::version_3(list, shape.len(), &form, filler)?,
         };
         let keys = about.get("chunk_key_encoding");
         let separator = keys.and_then(|keys| keys.pointer("/configuration/separator")?.as_str());
@@ -132,17 +138,18 @@ impl Array {
         Array {
             path: path.to_owned(),
             shape,
-            kind,
-            time,
             dimensions: names.map(|names| texts(names)).unwrap_or_default(),
             attributes: about.get("attributes").and_then(Value::as_object).cloned().unwrap_or_default(),
             chunks,
             shards,
             prefix,
             separator,
-            codecs,
             has_fill: about.get("fill_value").is_some_and(|value| !value.is_null()),
             fill,
+            stored: form.size().unwrap_or(1),
+            start: 0,
+            form: form.with_order(codecs.is_swapped),
+            codecs,
             kept: Arc::default(),
             far: None,
         }
@@ -152,7 +159,7 @@ impl Array {
     /// Refuse what no file can have, and give the empty value the order of bytes that all others have.
     fn checked(mut self) -> Result<Array> {
         let volume = |shape: &[usize]| {
-            let size = self.kind.size().unwrap_or(1);
+            let size = self.form.size().unwrap_or(1);
             let volume = shape.iter().try_fold(size, |all, &n| all.checked_mul(n));
             volume.filter(|&volume| volume <= isize::MAX as usize)
         };
@@ -162,10 +169,29 @@ impl Array {
         if volume(&self.shape).is_none() || volume(&self.chunks).is_none() {
             return Err(damaged!("no array has {:?} values in chunks of {:?}", self.shape, self.chunks));
         }
-        if self.codecs.is_swapped {
-            self.fill.chunks_mut(self.kind.unit()).for_each(<[u8]>::reverse);
-        }
+        self.form.swap(&mut self.fill);
         Ok(self)
+    }
+
+    /// One field of an array of records, which shares its chunks with all others.
+    pub fn field(&self, name: &str) -> Result<Array> {
+        if !self.form.inner.is_empty() {
+            return Err(unsupported!(
+                "{}: every value has several records, which come as a whole",
+                self.path.display()
+            ));
+        }
+        let field = self.form.fields.iter().find(|field| field.name == name);
+        let field = field.ok_or_else(|| {
+            let names: Vec<_> = self.form.fields.iter().map(|field| &*field.name).collect();
+            argument!("{}: there is no field {name:?}, but {names:?}", self.path.display())
+        })?;
+        Ok(Array {
+            form: field.form.clone(),
+            fill: self.fill[field.bytes()].to_vec(),
+            start: self.start + field.start,
+            ..self.clone()
+        })
     }
 
     pub(crate) fn in_store(self, far: Option<&Arc<Files>>) -> Array {
@@ -204,20 +230,18 @@ impl Array {
     /// number that is missing.
     pub fn fill(&self) -> Option<Vec<u8>> {
         let mut fill = self.fill.clone();
-        if self.codecs.is_swapped {
-            fill.chunks_mut(self.kind.unit()).for_each(<[u8]>::reverse);
-        }
+        self.form.swap(&mut fill);
         self.has_fill.then_some(fill)
     }
 
     /// The type of the numbers. Text has none.
     pub fn dtype(&self) -> Result<DType> {
-        self.kind.dtype().map_err(|error| error.at(self.path.display()))
+        self.form.dtype().map_err(|error| error.at(self.path.display()))
     }
 
     /// Bytes of a value, for arrays of anything but text of any length.
     pub(crate) fn size(&self) -> Result<usize> {
-        let size = self.kind.size();
+        let size = self.form.size();
         size.ok_or_else(|| unsupported!("{}: the values have no fixed size", self.path.display()))
     }
 
@@ -288,9 +312,9 @@ impl Array {
 
     /// No chunk that is right has more bytes in its file than this.
     pub(crate) fn most_bytes(&self) -> usize {
-        match self.kind.size() {
-            Some(size) => self.codecs.most_bytes(size * self.chunks.iter().product::<usize>()),
-            None => LONGEST_TEXT,
+        match self.form.kind.is_any_length() {
+            false => self.codecs.most_bytes(self.stored * self.chunks.iter().product::<usize>()),
+            true => LONGEST_TEXT,
         }
     }
 
@@ -314,73 +338,72 @@ impl Array {
     }
 
     fn read_texts(&self) -> Result<Vec<(String, usize)>> {
-        let size = match self.kind {
-            Kind::Letters(letters) => 4 * letters,
-            Kind::Bytes(size) => size,
-            Kind::Text => {
-                let texts = self.read_texts_of_any_length()?;
-                let runs = texts.chunk_by(|a, b| a == b);
-                return Ok(runs.map(|same| (same[0].clone(), same.len())).collect());
-            }
-            Kind::Number(dtype) => return Err(unsupported!("these are numbers of the type {}", dtype.name())),
+        if self.form.kind == Kind::Text {
+            let texts = self.any_length(&(0..self.len() as u64).collect::<Vec<_>>(), 1)?;
+            let runs = texts.chunk_by(|a, b| a == b);
+            return Ok(runs.map(|same| (String::from_utf8_lossy(&same[0]).into_owned(), same.len())).collect());
+        }
+        let (Kind::Letters(_) | Kind::Bytes(_), Some(size)) = (self.form.kind, self.form.size()) else {
+            return Err(unsupported!("these are {:?}, and not text", self.form.kind));
         };
         if self.len() > LONGEST_TEXT / size {
             return Err(unsupported!("there are {} pieces of text", self.len()));
         }
         let mut bytes = vec![0; self.len() * size];
         self.read(&Span::whole(&self.shape), &mut bytes, 1)?;
-        let text = |bytes: &[u8]| match self.kind {
-            Kind::Letters(_) => {
-                let letters = bytes.as_chunks().0.iter().map(|&letter| u32::from_ne_bytes(letter));
-                let letters = letters.take_while(|&letter| letter != 0);
-                letters.map(|letter| char::from_u32(letter).unwrap_or(char::REPLACEMENT_CHARACTER)).collect()
-            }
-            _ => {
-                let end = bytes.iter().position(|&byte| byte == 0).unwrap_or(size);
-                String::from_utf8_lossy(&bytes[..end]).into_owned()
-            }
-        };
         let (mut runs, mut last): (Vec<(String, usize)>, &[u8]) = (Vec::new(), &[]);
         for bytes in bytes.chunks_exact(size) {
             match runs.last_mut() {
                 Some(run) if bytes == last => run.1 += 1,
-                _ => runs.push((text(bytes), 1)),
+                _ => runs.push((self.form.text(bytes), 1)),
             }
             last = bytes;
         }
         Ok(runs)
     }
 
-    fn read_texts_of_any_length(&self) -> Result<Vec<String>> {
-        if self.len() > MOST_TEXTS {
-            return Err(unsupported!("there are {} pieces of text", self.len()));
+    /// Text or bytes of any length at some places, which count all values in their order.
+    pub fn any_length(&self, places: &[u64], threads: usize) -> Result<Vec<Vec<u8>>> {
+        if places.len() > MOST_TEXTS {
+            return Err(unsupported!("there are {} pieces of text", places.len()));
         }
-        let empty = String::from_utf8_lossy(&self.fill).into_owned();
-        let (mut texts, opened) = (vec![empty; self.len()], Opened::default());
-        for place in self.places() {
-            if let Some(found) = self.read_chunk_of_text(&place, &opened)? {
-                // Chunks reach over the ends of the axes.
-                let rest = place.iter().zip(&self.chunks).zip(&self.shape);
-                let wanted = rest.map(|((place, chunk), length)| (length - place * chunk).min(*chunk));
-                let (mut wanted, mut inside) = (wanted.product::<usize>(), vec![0; self.shape.len()]);
-                for text in found {
-                    let axes = || place.iter().zip(&self.chunks).zip(&inside).zip(&self.shape);
-                    let places = axes().map(|(((place, chunk), inside), length)| (place * chunk + inside, *length));
-                    if places.clone().all(|(place, length)| place < length) {
-                        texts[places.fold(0, |all, (place, length)| all * length + place)] = text;
-                        wanted = wanted.saturating_sub(1);
-                    }
-                    next(&mut inside, &self.chunks);
-                }
-                if wanted > 0 {
-                    return Err(damaged!("a chunk of text is too short"));
-                }
+        // What is wanted of each chunk: where that is there, and where it goes.
+        let mut chunks = BTreeMap::<Vec<usize>, Vec<(usize, usize)>>::new();
+        for (to, &place) in places.iter().enumerate() {
+            let (mut rest, mut chunk) = (place as usize, vec![0; self.shape.len()]);
+            let (mut inside, mut step) = (0, 1);
+            for axis in (0..self.shape.len()).rev() {
+                let i = rest % self.shape[axis];
+                rest /= self.shape[axis];
+                chunk[axis] = i / self.chunks[axis];
+                inside += i % self.chunks[axis] * step;
+                step *= self.chunks[axis];
             }
+            if rest > 0 {
+                return Err(argument!("there is no value {place} of {}", self.len()));
+            }
+            chunks.entry(chunk).or_default().push((inside, to));
         }
-        Ok(texts)
+        let opened = Opened::default();
+        let found = pool::map_each(chunks.into_iter().collect(), threads, |(chunk, wanted)| {
+            let values = self.read_chunk_of_text(&chunk, &opened)?;
+            let value = |(inside, to): (usize, usize)| match &values {
+                None => Ok((to, self.fill.clone())),
+                Some(values) => {
+                    let value = values.get(inside).ok_or_else(|| damaged!("a chunk of text is too short"))?;
+                    Ok::<_, Error>((to, value.clone()))
+                }
+            };
+            wanted.into_iter().map(value).collect::<Result<Vec<_>>>()
+        })?;
+        let mut values = vec![Vec::new(); places.len()];
+        for (to, value) in found.into_iter().flatten() {
+            values[to] = value;
+        }
+        Ok(values)
     }
 
-    fn read_chunk_of_text(&self, place: &[usize], opened: &Opened) -> Result<Option<Vec<String>>> {
+    fn read_chunk_of_text(&self, place: &[usize], opened: &Opened) -> Result<Option<Vec<Vec<u8>>>> {
         let mut tries = 0;
         let read = |rooms: &mut [Room]| {
             if tries > 0 {
@@ -398,20 +421,15 @@ impl Array {
             // Nobody knows before how long it will be. Memory that stays empty costs nothing.
             let unpacked = unpacked.sized(LONGEST_TEXT)?;
             let size = Desk::with(|desk| self.codecs.decode(desk, packed, &self.chunks, unpacked))?;
-            texts_of_any_length(&unpacked[..size]).map(Some)
+            values_of_any_length(&unpacked[..size]).map(Some)
         };
         let mut read = read;
         steady(|| Room::with(1, &mut read))
     }
 }
 
-/// The type of whole numbers that stand for times, and what times these are.
-fn times(about: Option<&Value>) -> (Option<Value>, Option<String>) {
-    about.and_then(kind::time).unzip()
-}
-
-/// Text of any length: how many there are, and then each with its length.
-fn texts_of_any_length(bytes: &[u8]) -> Result<Vec<String>> {
+/// Text or bytes of any length: how many there are, and then each with its length.
+fn values_of_any_length(bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
     let cut = || damaged!("a chunk of text is cut off");
     let number = |bytes: &mut &[u8]| {
         let (number, rest) = bytes.split_first_chunk().ok_or_else(cut)?;
@@ -419,14 +437,14 @@ fn texts_of_any_length(bytes: &[u8]) -> Result<Vec<String>> {
         Ok::<_, Error>(u32::from_le_bytes(*number) as usize)
     };
     let mut rest = bytes;
-    let mut texts = Vec::new();
+    let mut values = Vec::new();
     for _ in 0..number(&mut rest)? {
         let length = number(&mut rest)?;
-        let (text, after) = rest.split_at_checked(length).ok_or_else(cut)?;
-        texts.push(String::from_utf8_lossy(text).into_owned());
+        let (value, after) = rest.split_at_checked(length).ok_or_else(cut)?;
+        values.push(value.to_vec());
         rest = after;
     }
-    Ok(texts)
+    Ok(values)
 }
 
 pub fn list(value: Option<&Value>) -> &[Value] {
