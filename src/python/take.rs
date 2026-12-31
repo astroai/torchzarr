@@ -134,8 +134,8 @@ fn view(given: &Bound<'_, PyAny>, form: &Form) -> PyResult<Option<View>> {
     if is_plain || !given.hasattr("shape")? || matches!(form.kind, Kind::Letters(_) | Kind::Bytes(_)) {
         return Ok(None);
     }
-    let (given, time) = here(given)?;
-    let view = View::of(&given)?;
+    let (given, time) = as_numbers(given)?;
+    let view = View::fetch(&given)?;
     let (found, wanted) = (time.as_deref().unwrap_or(view.dtype().name()), form.dtype()?.name());
     let is_right = match (&time, &form.time) {
         (Some(time), Some(wanted)) => time == wanted,
@@ -150,12 +150,8 @@ fn view(given: &Bound<'_, PyAny>, form: &Form) -> PyResult<Option<View>> {
     }
 }
 
-/// The same tensor in the memory of the CPU, without its history. NumPy lets nobody see its times, which are whole numbers
-/// that stand for this type.
-fn here<'py>(given: &Bound<'py, PyAny>) -> PyResult<(Bound<'py, PyAny>, Option<String>)> {
-    if given.hasattr("detach")? {
-        return Ok((given.call_method0("detach")?.call_method0("cpu")?, None));
-    }
+/// The same tensor with numbers that others can see, for times and raw bytes of NumPy, and the type of such times.
+fn as_numbers<'py>(given: &Bound<'py, PyAny>) -> PyResult<(Bound<'py, PyAny>, Option<String>)> {
     let py = given.py();
     let dtype = given.getattr_opt("dtype")?;
     let kind = dtype.as_ref().map(|dtype| dtype.getattr_opt("kind")).transpose()?.flatten();
@@ -173,10 +169,6 @@ fn here<'py>(given: &Bound<'py, PyAny>) -> PyResult<(Bound<'py, PyAny>, Option<S
         let shape: Vec<usize> = given.getattr("shape")?.extract()?;
         let bytes = bytes.call_method1("view", ("u1",))?;
         return Ok((bytes.call_method1("reshape", ([&*shape, &[size]].concat(),))?, None));
-    }
-    // An array of JAX can be on several devices.
-    if given.hasattr("addressable_shards")? {
-        return Ok((py.import("jax")?.call_method1("device_get", (given,))?, None));
     }
     Ok((given.clone(), None))
 }

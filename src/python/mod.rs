@@ -11,8 +11,8 @@ use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::sync::Arc;
 
 use bolide_base::lock::Latest;
-use bolide_base::python::{Library, View};
-use bolide_base::{Array as Memory, DType, Error, pool, recent};
+use bolide_base::python::{Goal, Library, View};
+use bolide_base::{DType, Error, pool, recent};
 use bolide_far::python::{Given, away};
 use pyo3::exceptions::{PyKeyError, PyOSError, PyPermissionError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -23,44 +23,6 @@ use new::New;
 use select::{Boxes, Selection};
 use take::Taken;
 use values::Values;
-
-/// What tensors are made, where, and by how many threads.
-#[derive(Clone)]
-struct Goal {
-    library: Library,
-    /// A device of PyTorch, if it is not the memory of this computer.
-    device: Option<Arc<Py<PyAny>>>,
-}
-
-impl Goal {
-    fn new(library: Library, device: Option<Bound<'_, PyAny>>) -> PyResult<Goal> {
-        let Some(device) = device else { return Ok(Goal { library, device: None }) };
-        if library != Library::PyTorch {
-            return Err(PyTypeError::new_err(
-                "device is for tensors of PyTorch. jax.device_put brings arrays of JAX to a GPU",
-            ));
-        }
-        let device = device.py().import("torch")?.getattr("device")?.call1((device,))?;
-        let is_here = device.getattr("type")?.extract::<String>()? == "cpu";
-        Ok(Goal { library, device: (!is_here).then(|| Arc::new(device.unbind())) })
-    }
-
-    /// The same, unless somebody wants something else for one read.
-    fn or(&self, library: Option<Bound<'_, PyAny>>, device: Option<Bound<'_, PyAny>>) -> PyResult<Goal> {
-        if library.is_none() && device.is_none() {
-            return Ok(self.clone());
-        }
-        let library = library.map_or(Ok(self.library), |library| Library::of(&library))?;
-        Goal::new(library, device)
-    }
-
-    fn give<'py>(&self, py: Python<'py>, memory: Memory) -> PyResult<Bound<'py, PyAny>> {
-        match &self.device {
-            Some(device) => memory.into_torch_on(device.bind(py)),
-            None => memory.into_python(py, self.library),
-        }
-    }
-}
 
 /// What was given to `open`, for another process, and what to make of it.
 struct Root {
@@ -360,7 +322,7 @@ impl Dataset {
         py: Python<'py>,
         index: Option<Bound<'py, PyAny>>,
         out: Option<Bound<'py, PyAny>>,
-        library: Option<Bound<'py, PyAny>>,
+        library: Option<Library>,
         device: Option<Bound<'py, PyAny>>,
         threads: Option<usize>,
     ) -> PyResult<Bound<'py, PyAny>> {
@@ -417,7 +379,7 @@ impl Dataset {
         starts: &Bound<'py, PyAny>,
         size: Vec<usize>,
         out: Option<Bound<'py, PyAny>>,
-        library: Option<Bound<'py, PyAny>>,
+        library: Option<Library>,
         device: Option<Bound<'py, PyAny>>,
         threads: Option<usize>,
     ) -> PyResult<Bound<'py, PyAny>> {
@@ -460,9 +422,9 @@ fn map_of(attributes: &Bound<'_, PyDict>) -> PyResult<Map> {
 /// What makes the same again from what was given to `open`.
 fn reduce<'py>(py: Python<'py>, root: &Root, place: &str, fields: &[String]) -> PyResult<Bound<'py, PyTuple>> {
     let again = py.import("torchzarr._native")?.getattr("_again")?;
-    let device = root.goal.device.as_ref().map(|device| device.bind(py).str()).transpose()?;
+    let (library, device) = root.goal.names(py)?;
     let mode = if root.is_writable { "r+" } else { "r" };
-    (again, (&root.source, root.goal.library.name(), device, mode, place, fields).into_pyobject(py)?).into_pyobject(py)
+    (again, (&root.source, library, device, mode, place, fields).into_pyobject(py)?).into_pyobject(py)
 }
 
 /// Something in a store that has come from another process.
@@ -695,7 +657,7 @@ impl Group {
         py: Python<'py>,
         names: Vec<String>,
         index: Option<Bound<'py, PyAny>>,
-        library: Option<Bound<'py, PyAny>>,
+        library: Option<Library>,
         device: Option<Bound<'py, PyAny>>,
         threads: Option<usize>,
     ) -> PyResult<Bound<'py, PyDict>> {
@@ -842,7 +804,7 @@ fn create_array<'py>(
         fill_new(&array, taken.as_ref(), threads)?;
         Ok(array)
     })?;
-    let goal = Goal { library: Library::PyTorch, device: None };
+    let goal = Goal::from(Library::PyTorch);
     let root = Arc::new(Root { source: path.clone().unbind(), goal, is_writable: true });
     object(py, &root, Node::Array(array.into()), String::new())
 }

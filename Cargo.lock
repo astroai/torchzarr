@@ -26,7 +26,7 @@ dependencies = [
 [[package]]
 name = "bolide-base"
 version = "0.1.0"
-source = "git+https://github.com/astroai/bolide?rev=8983c4bdd4722bb80947142a97f5ceb53e170dd0#8983c4bdd4722bb80947142a97f5ceb53e170dd0"
+source = "git+https://github.com/astroai/bolide?rev=f2cd08b854a43e782c61a31de2e2fe20009fdc38#f2cd08b854a43e782c61a31de2e2fe20009fdc38"
 dependencies = [
  "bolide-map",
  "libc",
@@ -37,21 +37,23 @@ dependencies = [
 [[package]]
 name = "bolide-codecs"
 version = "0.1.0"
-source = "git+https://github.com/astroai/bolide?rev=8983c4bdd4722bb80947142a97f5ceb53e170dd0#8983c4bdd4722bb80947142a97f5ceb53e170dd0"
+source = "git+https://github.com/astroai/bolide?rev=f2cd08b854a43e782c61a31de2e2fe20009fdc38#f2cd08b854a43e782c61a31de2e2fe20009fdc38"
 dependencies = [
  "bolide-base",
  "bolide-pack",
  "bzip2",
+ "crc32c",
  "libdeflater",
  "lz4_flex",
  "snap",
+ "twox-hash",
  "zstd-safe",
 ]
 
 [[package]]
 name = "bolide-far"
 version = "0.1.0"
-source = "git+https://github.com/astroai/bolide?rev=8983c4bdd4722bb80947142a97f5ceb53e170dd0#8983c4bdd4722bb80947142a97f5ceb53e170dd0"
+source = "git+https://github.com/astroai/bolide?rev=f2cd08b854a43e782c61a31de2e2fe20009fdc38#f2cd08b854a43e782c61a31de2e2fe20009fdc38"
 dependencies = [
  "bolide-base",
  "pyo3",
@@ -60,7 +62,7 @@ dependencies = [
 [[package]]
 name = "bolide-gather"
 version = "0.1.0"
-source = "git+https://github.com/astroai/bolide?rev=8983c4bdd4722bb80947142a97f5ceb53e170dd0#8983c4bdd4722bb80947142a97f5ceb53e170dd0"
+source = "git+https://github.com/astroai/bolide?rev=f2cd08b854a43e782c61a31de2e2fe20009fdc38#f2cd08b854a43e782c61a31de2e2fe20009fdc38"
 dependencies = [
  "bolide-base",
  "smallvec",
@@ -69,7 +71,7 @@ dependencies = [
 [[package]]
 name = "bolide-map"
 version = "0.1.0"
-source = "git+https://github.com/astroai/bolide?rev=8983c4bdd4722bb80947142a97f5ceb53e170dd0#8983c4bdd4722bb80947142a97f5ceb53e170dd0"
+source = "git+https://github.com/astroai/bolide?rev=f2cd08b854a43e782c61a31de2e2fe20009fdc38#f2cd08b854a43e782c61a31de2e2fe20009fdc38"
 dependencies = [
  "libc",
 ]
@@ -77,7 +79,7 @@ dependencies = [
 [[package]]
 name = "bolide-pack"
 version = "0.1.0"
-source = "git+https://github.com/astroai/bolide?rev=8983c4bdd4722bb80947142a97f5ceb53e170dd0#8983c4bdd4722bb80947142a97f5ceb53e170dd0"
+source = "git+https://github.com/astroai/bolide?rev=f2cd08b854a43e782c61a31de2e2fe20009fdc38#f2cd08b854a43e782c61a31de2e2fe20009fdc38"
 dependencies = [
  "bzip2",
  "crc32fast",
@@ -599,6 +601,12 @@ dependencies = [
  "pyo3",
  "torchzarr",
 ]
+
+[[package]]
+name = "twox-hash"
+version = "2.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 
 [[package]]
 name = "typenum"
