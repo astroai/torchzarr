@@ -181,9 +181,19 @@ impl Found {
         if let Some(row) = self.one_place(chunk, &row) {
             return part::copy([row], row.len(), out, out.len(), runs);
         }
-        for (from, to) in runs.iter() {
-            let from = row.start + from;
-            self.copy_all(chunk, from..from + runs.size, &mut out[to..][..runs.size]);
+        for (from, to) in &runs.starts {
+            let (mut from, mut to, mut left) = (row.start + from, *to, runs.count);
+            while left > 0 {
+                // Those that are in the same block come together.
+                let end = (from / self.size + 1) * self.size;
+                let count = end.saturating_sub(from + runs.size).checked_div(runs.near).map_or(1, |n| left.min(n + 1));
+                let bytes = from..from + (count - 1) * runs.near + runs.size;
+                match self.one_place(chunk, &bytes) {
+                    Some(bytes) => part::copy_pieces(bytes, &mut out[to..], runs.size, (count, runs.near, runs.far)),
+                    None => self.copy_all(chunk, bytes, &mut out[to..][..runs.size]),
+                }
+                (from, to, left) = (from + count * runs.near, to + count * runs.far, left - count);
+            }
         }
     }
 

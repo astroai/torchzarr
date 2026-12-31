@@ -205,11 +205,15 @@ impl Array {
         self.parts_of(rows, section).all(|rows| {
             let (first, last) = ends(rows);
             let mut counts = vec![0; ((last / step - first / step) as usize).saturating_add(1).min(rows.len())];
-            // Nobody needs a chunk without any of these rows.
-            let is_counted = rows.iter().all(|row| {
-                let count = counts.get_mut((row / step - first / step) as usize);
-                count.map(|count| *count += 1).is_some()
+            // Mostly, a row is in the same chunk as the one before it, and it takes a while to find another one.
+            let (mut start, mut chunk) = (u64::MAX, 0);
+            let is_counted = rows.iter().all(|&row| {
+                if row.wrapping_sub(start) >= step {
+                    (start, chunk) = (row / step * step, (row / step - first / step) as usize);
+                }
+                counts.get_mut(chunk).map(|count| *count += 1).is_some()
             });
+            // Nobody needs a chunk without any of these rows.
             is_counted && counts.iter().all(|&count| count * NEAR_ROWS >= step.min(last - first + 1))
         })
     }

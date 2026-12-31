@@ -502,26 +502,34 @@ fn repeat(bytes: &[u8], out: &mut [u8]) {
     }
 }
 
+/// Do something with the size of a piece as a constant, or `else` if that is not the one of a few values.
+macro_rules! with_size {
+    ($size:expr, $n:ident => $done:expr, $else:expr) => {
+        with_size!(@ $size, $n => $done, $else, 1 2 4 8 16)
+    };
+    (@ $size:expr, $n:ident => $done:expr, $else:expr, $($known:literal)*) => {
+        match $size {
+            $($known => {
+                const $n: usize = $known;
+                $done
+            })*
+            _ => $else,
+        }
+    };
+}
+
 /// Copy these runs of every row, from several chunks with runs that follow each other in the result. A row has `near` bytes in
 /// a chunk, or none if all rows are the same, and `far` in the result.
 pub fn copy<const M: usize>(from: [&[u8]; M], near: usize, out: &mut [u8], far: usize, runs: &Runs) {
-    // Mostly, this is the size of a few values.
-    match runs.size {
-        1 => copy_sized::<1, M>(from, near, out, far, runs),
-        2 => copy_sized::<2, M>(from, near, out, far, runs),
-        4 => copy_sized::<4, M>(from, near, out, far, runs),
-        8 => copy_sized::<8, M>(from, near, out, far, runs),
-        16 => copy_sized::<16, M>(from, near, out, far, runs),
-        size => {
-            for (row, out) in out.chunks_mut(far).enumerate() {
-                for (start, to) in runs.iter() {
-                    for (from, out) in from.iter().zip(out[to..].chunks_mut(size)) {
-                        out.copy_from_slice(&from[row * near + start..][..size]);
-                    }
+    with_size!(runs.size, N => copy_sized::<N, M>(from, near, out, far, runs), {
+        for (row, out) in out.chunks_mut(far).enumerate() {
+            for (start, to) in runs.iter() {
+                for (from, out) in from.iter().zip(out[to..].chunks_mut(runs.size)) {
+                    out.copy_from_slice(&from[row * near + start..][..runs.size]);
                 }
             }
         }
-    }
+    });
 }
 
 fn copy_sized<const N: usize, const M: usize>(from: [&[u8]; M], near: usize, out: &mut [u8], far: usize, runs: &Runs) {
@@ -530,15 +538,40 @@ fn copy_sized<const N: usize, const M: usize>(from: [&[u8]; M], near: usize, out
     let (few, many) = if rows.0 < pieces.0 { (rows, pieces) } else { (pieces, rows) };
     for (start, to) in &runs.starts {
         for i in 0..few.0 {
-            let (start, to) = (start + i * few.1, to + i * few.2);
+            let (start, out) = (start + i * few.1, &mut out[to + i * few.2..]);
+            if M == 1 {
+                copy_line::<N>(&from[0][start..], out, many);
+                continue;
+            }
             for j in 0..many.0 {
                 let start = start + j * many.1;
-                let out = &mut out[to + j * many.2..][..N * M];
+                let out = &mut out[j * many.2..][..N * M];
                 for (from, out) in from.iter().zip(out.as_chunks_mut::<N>().0) {
                     out.copy_from_slice(&from[start..][..N]);
                 }
             }
         }
+    }
+}
+
+/// Copy pieces of `size` bytes: so many of them, with so many bytes from one to the next in `from` and in `out`.
+pub fn copy_pieces(from: &[u8], out: &mut [u8], size: usize, (count, near, far): (usize, usize, usize)) {
+    with_size!(size, N => copy_line::<N>(from, out, (count, near, far)), {
+        for i in 0..count {
+            out[i * far..][..size].copy_from_slice(&from[i * near..][..size]);
+        }
+    });
+}
+
+fn copy_line<const N: usize>(from: &[u8], out: &mut [u8], (count, near, far): (usize, usize, usize)) {
+    if count < 2 || near == 0 {
+        (0..count).for_each(|i| out[i * far..][..N].copy_from_slice(&from[..N]));
+    } else if far == N {
+        let out = out.as_chunks_mut::<N>().0.iter_mut().take(count);
+        out.zip(from.chunks(near)).for_each(|(out, from)| out.copy_from_slice(&from[..N]));
+    } else {
+        let out = out.chunks_mut(far).take(count);
+        out.zip(from.chunks(near)).for_each(|(out, from)| out[..N].copy_from_slice(&from[..N]));
     }
 }
 

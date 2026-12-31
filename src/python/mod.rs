@@ -817,7 +817,10 @@ fn open<'py>(
 fn given(source: &Bound<'_, PyAny>) -> PyResult<Given> {
     match source.get_type().name()?.to_str()? {
         "LocalStore" => Given::of(&source.getattr("root")?),
-        "ZipStore" => Given::of(&source.getattr("path")?),
+        // Python reads zip files too, but only it can write them.
+        "ZipStore" if source.getattr("read_only")?.is_truthy()? && !source.getattr("path")?.is_none() => {
+            Given::of(&source.getattr("path")?)
+        }
         _ if ["store_path", "list_dir"].iter().any(|name| source.hasattr(name).unwrap_or(false))
             || source.hasattr("store")? && source.hasattr("path")? =>
         {
