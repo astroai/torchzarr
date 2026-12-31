@@ -4,10 +4,11 @@ State on 31 December 2026. For whoever goes on with it, a person or an agent. Th
 writes, what it promises, and how to build and test it. [The guide](docs/guide.md) is for its users.
 
 - **What it is.** Arrays of Zarr 2 and 3 into tensors and back, in Rust, without zarr-python and NumPy. It began as a part
-  of torchvisibility. It stands on [bolide](https://github.com/astroai/bolide) at `8ca5861`, which is in its `main`.
+  of torchvisibility. It stands on [bolide](https://github.com/astroai/bolide) at `952abc6`, which is in its `main`.
 - **State.** It reads and writes all types, codecs, filters and layouts of zarr-python 3.5, apart from what is below. All
-  tests pass on Linux, macOS and Windows. All 252 answers about the public stores of
-  [io-harness](https://github.com/astroai/io-harness) equal those of zarr-python. It is not on PyPI.
+  tests pass on Linux, macOS and Windows. All answers about the public stores of
+  [io-harness](https://github.com/astroai/io-harness) equal those of zarr-python: 252 about the first ones, and 1,843 about
+  more than 50 others, four of them of Icechunk. Those have found five faults that random files had not. It is not on PyPI.
 
 ## How it is made
 
@@ -18,13 +19,23 @@ writes, what it promises, and how to build and test it. [The guide](docs/guide.m
 - What a process knows of a server counts only until its next write there (`far.rs`).
 - Chunks of different sizes (`uneven.rs`) are several arrays with chunks of one size, so that nothing else has to know of
   them.
-- A zip file (`zip.rs`) is a store far away like those on servers.
+- A zip file (`zip.rs`) is a store far away like those on servers. So is a store of Icechunk (`ice.rs`, `flat.rs`), which
+  gives the names of Zarr to parts of its own files, and of files elsewhere (`elsewhere.rs`, `python/originals.py`). Each
+  read of those asks for their dates, and nothing keeps these.
+- Any other store of zarr-python is made into a file system of fsspec (`python/stores.py`). That is how a session of Icechunk
+  and an open zip file are written.
+- Python writes `NaN` and halves of letters into JSON, where they are not allowed. `loose.rs` makes texts of them that no file
+  has, and turns them back at the end.
+- Many short rows, as in arrays with one axis or with a step along the last one, are copied by `Runs` in `part.rs`. One loop
+  for each size of a value makes that quick.
 
 ## Open
 
-1. torchvisibility still has a copy of the reader. Its branch takes this one.
-2. Not covered: Icechunk, floats of 8 bits and fewer, and writes of zfp, of whole numbers with 2 or 4 bits and into zip
-   files. All of them are errors that say so. Zstandard's own checksum is checked in a read, and not written.
+1. Not covered, with an error that says so: floats of 8 bits and fewer (bolide has no such types, and neither has
+   zarr-python), writes of zfp, chunks of Icechunk that are messages of GRIB (`gribberish`), and commits to Icechunk, which
+   its library makes. Zstandard's own checksum is checked in a read, and not written.
+2. Chunks of Icechunk in files elsewhere have only been compared with its library in one public store, NLDAS-3
+   (`s3://nasa-waterinsight`), and by hand.
 3. No GPU has been tried. For the Mac, ARM and Windows, only GitHub's checks have run it.
 4. A new commit of bolide has to be taken by all libraries that stand on it at the same time. bolide's own `HANDOFF.md`
    has the list.

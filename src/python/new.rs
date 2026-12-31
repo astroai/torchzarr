@@ -41,6 +41,10 @@ impl New<'_> {
             _ => return Err(PyTypeError::new_err("a new array needs data, or a shape and a dtype")),
         };
         let taken = self.data.as_ref().map(|data| Taken::of(data, &form, &shape)).transpose()?;
+        // Before there is a file.
+        if let Some(taken) = taken.as_ref().filter(|_| form.bits.is_some()) {
+            form.check(taken.bytes()?)?;
+        }
         // Nothing, or a negative number, stands for the whole axis.
         let parts = |given: &Option<Bound<'_, PyAny>>| {
             let whole = |axis: usize| shape.get(axis).map(|&length: &usize| length.max(1));

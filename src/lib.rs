@@ -2,7 +2,8 @@
 //!
 //! An array is written in chunks, and each of them is compressed on its own, in a file of its own or in one with others.
 //! A thread reads and decodes one chunk at a time. If the result takes a chunk as it is, it is decoded there and never
-//! copied. The files can also be on a server, for whoever brings a [`Store`](bolide_far::Store), or in a [`Zip`].
+//! copied. The files can also be on a server, for whoever brings a [`Store`](bolide_far::Store), in a [`Zip`], or in a
+//! store of Icechunk, whose versions an [`Ice`] opens.
 //!
 //! ```no_run
 //! use torchzarr::{Along, Group, Map, New, Span};
@@ -29,14 +30,18 @@ mod codec;
 mod codecs;
 mod create;
 mod disk;
+mod elsewhere;
 mod error;
 mod exact;
 mod far;
 mod filter;
+mod flat;
 mod form;
 mod group;
+mod ice;
 mod kept;
 mod kind;
+mod loose;
 mod numbers;
 mod part;
 #[cfg(feature = "python")]
@@ -49,8 +54,10 @@ mod zip;
 pub use array::Array;
 pub use boxes::ask_all;
 pub use create::New;
+pub use elsewhere::{Dates, Elsewhere, Place};
 pub use form::{Field, Form};
 pub use group::{Group, Node};
+pub use ice::{At, Ice};
 pub use kind::Kind;
 pub use read::Span;
 /// What attributes hold.
@@ -58,4 +65,8 @@ pub use serde_json::Value;
 pub use uneven::Edges;
 pub use write::Along;
 pub use zip::Zip;
+/// Attributes, or a description.
+///
+/// Python also writes `NaN`, `Infinity` and `-Infinity`, which are no JSON. Here, each of them is a text with `U+FDD0` in
+/// front of its name. Half of a letter, such as `"\udc80"`, is `U+FDD1` with the 4 digits behind it.
 pub type Map = serde_json::Map<String, Value>;

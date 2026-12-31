@@ -1,12 +1,15 @@
 """Stores on servers, and on everything else that fsspec knows."""
 
 import collections
+import email.utils
 import http.server
+import math
 import pathlib
 import pickle
 import shutil
 import threading
 import time
+import urllib.parse
 
 import numpy as np
 import pytest
@@ -22,6 +25,9 @@ pytest.importorskip("aiohttp")
 rng = np.random.default_rng(5)
 
 
+FOREVER = "Fri, 31 Dec 9999 23:59:59 GMT"
+
+
 class Server(http.server.ThreadingHTTPServer):
     """The files of a folder over HTTP."""
 
@@ -35,6 +41,7 @@ class Server(http.server.ThreadingHTTPServer):
         # What to say instead of the right answer, or None: from the path, how often it was asked for, and the bytes.
         self.change = lambda path, times, body: None
         self.times, self.lock = collections.Counter(), threading.Lock()
+        self.has_dates = False
         super().__init__(("127.0.0.1", 0), Handler)
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
@@ -54,7 +61,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     disable_nagle_algorithm = True
 
     def do_GET(self):
-        server, name, part = self.server, self.path.lstrip("/"), self.headers.get("Range")
+        server, name, part = self.server, urllib.parse.unquote(self.path).lstrip("/"), self.headers.get("Range")
         with server.lock:
             server.questions.append((name, part))
             server.times[name, part] += 1
@@ -64,10 +71,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
         time.sleep(server.delay)
         status, body = self.find(server.folder / name, part)
         status, body = server.change(name, times, body) or (status, body)
+        if status in (200, 206) and server.has_dates:
+            about = (server.folder / name).stat()
+            date, etag = int(about.st_mtime), f'"{about.st_mtime_ns:x}-{about.st_size:x}"'
+            latest = email.utils.parsedate_to_datetime(self.headers.get("If-Unmodified-Since", FOREVER)).timestamp()
+            if self.headers.get("If-Match", etag).strip('"') != etag.strip('"') or date > latest:
+                status, body = 412, b""
         with server.lock:
             server.busy -= 1
         self.send_response(status)
         self.send_header("Content-Length", str(len(body)))
+        if status == 206:
+            size = (server.folder / name).stat().st_size
+            start = part.removeprefix("bytes=").split("-")[0] or size - len(body)
+            self.send_header("Content-Range", f"bytes {start}-{int(start) + len(body) - 1}/{size}")
+        if status in (200, 206) and server.has_dates:
+            self.send_header("Last-Modified", email.utils.formatdate(date, usegmt=True))
+            self.send_header("ETag", etag)
         self.end_headers()
         if self.command == "GET":
             self.wfile.write(body)
@@ -472,3 +492,30 @@ def test_nobody_reads_an_old_chunk(writable):
         done = i
     [thread.join() for thread in threads]
     assert not failed
+
+
+@pytest.mark.parametrize("version", [2, 3])
+@pytest.mark.parametrize("is_known", [False, True])
+def test_attributes_that_are_no_json(tmp_path, server, version, is_known):
+    """Python writes more than JSON, and nobody has to know it to read the numbers."""
+    half = {"a": "\udce2\udc80\udc99 é", "\udc80": ["\ud83d", "😀", "\ufdd1", "\\ud83d"], "b": "NaN"}
+    attributes = {**half, "number": math.nan, "deep": {"all": [math.inf, -math.inf, 1.5]}}
+    group = zarr.open_group(tmp_path / "a", mode="w", zarr_format=version, attributes=attributes)
+    array = group.create_array("x", shape=(4,), chunks=(2,), dtype="<f4", attributes=attributes)
+    array[:] = range(4)
+    if is_known:
+        zarr.consolidate_metadata(tmp_path / "a")
+    for source in [tmp_path / "a", server / "a"]:
+        group = torchzarr.open(source)
+        assert repr(group.attributes) == repr(attributes) == repr(dict(zarr.open_group(tmp_path / "a").attrs))
+        assert repr(group["x"].attributes) == repr(attributes)
+        assert group["x"][:].tolist() == list(range(4))
+    # Whoever changes something else leaves them as they are.
+    group = torchzarr.open(tmp_path / "a", mode="r+")
+    group.update_attributes({"new": 1})
+    group["x"].update_attributes({"new": 1})
+    group["x"].append(np.arange(4, 7, dtype="<f4"))
+    theirs = zarr.open_group(tmp_path / "a", use_consolidated=False)
+    for node in [theirs, theirs["x"]]:
+        assert repr(dict(node.attrs)) == repr({**attributes, "new": 1})
+    assert theirs["x"][:].tolist() == list(range(7))

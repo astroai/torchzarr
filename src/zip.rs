@@ -187,24 +187,29 @@ impl Store for Zip {
     }
 
     fn folders(&self, path: &str) -> Result<Vec<String>> {
-        let inside = if path.is_empty() { String::new() } else { format!("{path}/") };
-        let (mut names, mut from) = (Vec::new(), inside.clone());
-        while let Some((next, _)) = self.entries.range::<str, _>((Bound::Included(&*from), Bound::Unbounded)).next() {
-            let Some(rest) = next.strip_prefix(&inside) else { break };
-            from = match rest.split_once('/') {
-                Some((name, _)) => {
-                    names.push(name.to_owned());
-                    // The first sign after `/` is the end of everything in this folder.
-                    format!("{inside}{name}0")
-                }
-                None => format!("{next}\0"),
-            };
-        }
-        // Names that go on with a sign in front of `/` come between those in a folder and the folder itself.
-        names.sort();
-        names.dedup();
-        Ok(names)
+        Ok(folders_in(&self.entries, path))
     }
+}
+
+/// The names of the folders in a folder, from the paths of all files.
+pub fn folders_in<T>(files: &BTreeMap<String, T>, path: &str) -> Vec<String> {
+    let inside = if path.is_empty() { String::new() } else { format!("{path}/") };
+    let (mut names, mut from) = (Vec::new(), inside.clone());
+    while let Some((next, _)) = files.range::<str, _>((Bound::Included(&*from), Bound::Unbounded)).next() {
+        let Some(rest) = next.strip_prefix(&inside) else { break };
+        from = match rest.split_once('/') {
+            Some((name, _)) => {
+                names.push(name.to_owned());
+                // The first sign after `/` is the end of everything in this folder.
+                format!("{inside}{name}0")
+            }
+            None => format!("{next}\0"),
+        };
+    }
+    // Names that go on with a sign in front of `/` come between those in a folder and the folder itself.
+    names.sort();
+    names.dedup();
+    names
 }
 
 impl Home {

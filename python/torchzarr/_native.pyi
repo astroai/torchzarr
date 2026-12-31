@@ -3,7 +3,8 @@ from collections.abc import Iterator, Sequence
 from types import EllipsisType
 from typing import Any, Literal, SupportsIndex
 
-# A path, an address such as `s3://bucket/name`, or an object of fsspec, Zarr or universal_pathlib that names a place there.
+# A path, an address such as `s3://bucket/name`, or an object of fsspec or universal_pathlib that names a place there. Also
+# any store, group or array of zarr-python, such as a session of Icechunk.
 # A zip file can also be an open file, or bytes.
 Source = str | pathlib.Path | Any
 Library = Literal["torch", "jax", "numpy"] | None
@@ -67,6 +68,9 @@ class Dataset:
     def update_attributes(self, attributes: dict[str, Any]) -> None:
         """Add attributes, or replace those that have the same names."""
     @property
+    def snapshot(self) -> str | None:
+        """The name of the version that this is, if the store has several, as those of Icechunk do."""
+    @property
     def fill_value(self) -> Any:
         """The value where nobody wrote anything, which often stands for "no value" as well. It is not applied."""
     def read(
@@ -116,6 +120,9 @@ class Group:
     def attributes(self, attributes: dict[str, Any]) -> None: ...
     def update_attributes(self, attributes: dict[str, Any]) -> None:
         """Add attributes, or replace those that have the same names."""
+    @property
+    def snapshot(self) -> str | None:
+        """The name of the version that this is, if the store has several, as those of Icechunk do."""
     @property
     def arrays(self) -> list[str]:
         """The names of the arrays in this group."""
@@ -177,8 +184,26 @@ class Group:
     def __contains__(self, path: str) -> bool: ...
     def __iter__(self) -> Iterator[str]: ...
 
-def open(source: Source, library: Library = "torch", device: Any = None, mode: Literal["r", "r+"] = "r") -> Any:
-    """A `Group`, or a `Dataset` if there is an array. With the mode "r+", it can also be changed, but not in a zip file."""
+def open(
+    source: Source,
+    library: Library = "torch",
+    device: Any = None,
+    mode: Literal["r", "r+"] = "r",
+    *,
+    branch: str | None = None,
+    tag: str | None = None,
+    snapshot: str | None = None,
+    elsewhere: Any = None,
+) -> Any:
+    """A `Group`, or a `Dataset` if there is an array. With the mode "r+", it can also be changed.
+
+    Zip files and stores of Icechunk only change through zarr-python and the library icechunk, as the guide says.
+
+    A store of Icechunk has several versions. This opens the newest one of the branch "main", or the one with one of these
+    names. Its chunks can be in files that are not in the store, and nobody reads those unless `elsewhere` says that it may:
+    with the beginning of their addresses such as "s3://bucket/files/", or a list of them. In a dict, each of these has the
+    options of fsspec for it, or another source that has copies of the files.
+    """
 
 def create(
     path: Source,

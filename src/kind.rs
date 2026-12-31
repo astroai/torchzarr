@@ -6,6 +6,7 @@ use serde_json::Value;
 
 use crate::error::{argument, damaged, unsupported};
 use crate::exact::Wide;
+use crate::loose::NUMBER;
 use crate::numbers::{Number, Numbers, with_number};
 
 /// The types of numbers that Zarr has.
@@ -157,7 +158,11 @@ impl Kind {
             return Ok(vec![0; size]);
         }
         let wrong = || damaged!("the value {value} of empty chunks is no {}", dtype.name());
-        let float = |value: &Value| match value.as_str() {
+        // Some writers put numbers in quotation marks. For a bool, nobody knows what that means.
+        let quoted = value.as_str().filter(|_| dtype != DType::Bool).and_then(|text| text.trim().parse().ok());
+        let quoted = quoted.map(Value::Number);
+        let value = quoted.as_ref().unwrap_or(value);
+        let float = |value: &Value| match value.as_str().map(|text| text.trim_start_matches(NUMBER)) {
             Some("NaN") => Some(f64::NAN),
             Some("Infinity") => Some(f64::INFINITY),
             Some("-Infinity") => Some(f64::NEG_INFINITY),

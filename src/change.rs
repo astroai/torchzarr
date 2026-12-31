@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
 
 use bolide_base::changing::Changing;
 use bolide_base::{Error, Result};
@@ -15,7 +16,7 @@ use crate::error::{argument, damaged, unsupported};
 use crate::far::Files;
 use crate::group::{find_array, json};
 use crate::write::{Along, hold, publish, remove};
-use crate::{Array, Group, Map, Node};
+use crate::{Array, Group, Ice, Map, Node, ice, loose};
 
 /// The files that make a folder a group or an array.
 const SIGNS: [&str; 3] = ["zarr.json", ".zarray", ".zgroup"];
@@ -241,8 +242,14 @@ impl Array {
         if let Some(uneven) = &new.uneven {
             edit.about.insert("chunk_grid".into(), uneven.describe());
         }
+        let grows_first = far.is_some_and(|far| far.grows_first().load(Relaxed));
+        if grows_first {
+            edit.write(far)?;
+        }
         write(&new, &old.shape)?;
-        edit.write(far)?;
+        if !grows_first {
+            edit.write(far)?;
+        }
         if shape.iter().zip(&old.shape).any(|(new, old)| new < old) {
             old.remove_outside(&new)?;
             new.trim(threads)?;
@@ -301,6 +308,9 @@ fn is_node(path: &Path, far: Far) -> Result<bool> {
 fn create(path: &Path, files: Descriptions, replaces: bool, far: Far) -> Result<()> {
     if far.is_none() && path.is_file() {
         return Err(unsupported!("{}: this is a file, and this version makes folders", path.display()));
+    }
+    if far.is_none() && Ice::is_at(path) {
+        return Err(ice::read_only().at(path.display()));
     }
     let is_there = is_node(path, far)?;
     if is_there && !replaces {
@@ -385,9 +395,9 @@ impl Edit {
 
 /// Write a description. On a disk, this is false if it is there already and may not be replaced.
 fn write(path: &Path, about: &impl serde::Serialize, replaces: bool, far: Far) -> Result<bool> {
-    let text = serde_json::to_vec_pretty(about).unwrap_or_default();
+    let text = loose::python(serde_json::to_string_pretty(about).unwrap_or_default()).into_bytes();
     match far {
-        Some(far) => far.describe(path, &text).map(|()| true),
+        Some(far) => far.describe(path, text).map(|()| true),
         None => publish(path, &text, replaces),
     }
 }

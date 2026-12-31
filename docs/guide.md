@@ -15,8 +15,8 @@ t2m.chunks, t2m.shards, t2m.fill_value, t2m.attributes
 alone = torchzarr.open("weather.zarr/t2m")  # an array on its own
 ```
 
-`torchzarr.open` takes a path, an address, a mapping of fsspec, a `UPath`, and the stores of zarr-python that are on a disk,
-in a zip file or stand on fsspec.
+`torchzarr.open` takes a path, an address, a mapping of fsspec, a `UPath`, and any store, group or array of zarr-python.
+Stores of [Icechunk](#icechunk) open in the same way.
 
 If the chunks do not all have the same size, `chunks` has a tuple for each axis with the length of every chunk, as in Dask.
 If they are in shards, `shards` has that.
@@ -227,6 +227,50 @@ with zipfile.ZipFile("weather.zarr.zip", "w", zipfile.ZIP_STORED) as packed:
             packed.write(path, path.relative_to("weather.zarr"))
 torchzarr.open("weather.zarr.zip")["t2m"].shape  # (24, 40, 50)
 ```
+
+A store of zarr-python can write a zip file. If a chunk is written twice, the file has both, and the last one counts:
+
+```python
+from zarr.storage import ZipStore
+
+with ZipStore("results.zarr.zip", mode="w") as packed:
+    torchzarr.create(packed).create_array("warm", t2m[:4] > 0, chunks=(1, 40, 50))
+```
+
+## Icechunk
+
+A store of [Icechunk](https://icechunk.io) has versions, as a repository of Git has. torchzarr reads both formats of it
+without the library, and opens the newest version of the branch `main` unless you name another one:
+
+```python
+import icechunk
+
+repository = icechunk.Repository.create(icechunk.local_filesystem_storage("results.icechunk"))
+session = repository.writable_session("main")
+torchzarr.create(session.store).create_array("warm", t2m[:4] > 0, chunks=(1, 40, 50))
+first = session.commit("the first four times")
+repository.create_tag("v1", first)
+
+results = torchzarr.open("results.icechunk")  # or with branch="main", tag="v1", or snapshot=first
+results["warm"].shape  # (4, 40, 50)
+results.snapshot == first  # True
+```
+
+What is open stays the same version, whatever others commit. Only the library can make a new version, so writes go into one
+of its sessions, as above. torchzarr can read from a session too, but a path or an address is quicker.
+
+The chunks of a virtual store are parts of other files, such as NetCDF or GRIB, which can be anywhere. torchzarr reads only
+those in places that you name, with the options of fsspec for each:
+
+```py
+options = {"anon": True, "client_kwargs": {"region_name": "us-west-2"}}
+store = torchzarr.open(
+    fsspec.get_mapper("s3://nasa-waterinsight/virtual-zarr-store/NLDAS-3-icechunk", **options),
+    elsewhere={"s3://nasa-waterinsight/NLDAS3/forcing/daily/": options},
+)
+```
+
+A store can have the date or the etag of such a file. If somebody has changed the file since then, reading it is an error.
 
 ## JAX and NumPy
 

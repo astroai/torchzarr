@@ -6,7 +6,7 @@ use bolide_base::{DType, Result, pool};
 use serde_json::Value;
 
 use crate::array::lengths;
-use crate::error::{damaged, unsupported};
+use crate::error::{argument, damaged, unsupported};
 use crate::kind::{self, Kind, bytes_of};
 use crate::numbers::swap;
 
@@ -188,6 +188,48 @@ impl Form {
         }
     }
 
+    /// Whether the values in a file have other bytes than in the memory.
+    pub fn is_other_in_files(&self) -> bool {
+        self.has_swapped() || self.bits.is_some()
+    }
+
+    /// Turn values in the memory into those of a file. The bits of a byte that a small integer does not use are 0 there.
+    pub fn pack(&self, values: &mut [u8]) {
+        self.swap(values);
+        if let Some(bits) = self.bits {
+            values.iter_mut().for_each(|value| *value &= (1 << bits) - 1);
+        }
+    }
+
+    /// The opposite.
+    pub fn unpack(&self, values: &mut [u8]) {
+        self.swap(values);
+        if self.bits.is_some() {
+            self.tidy(values);
+        }
+    }
+
+    /// The type of a file can have fewer numbers than that of a tensor. It is an error if it does not have these.
+    pub fn check(&self, values: &[u8]) -> Result<()> {
+        if self.bits.is_none() {
+            return Ok(());
+        }
+        let is_there = |&value: &u8| {
+            let mut tidy = [value];
+            self.tidy(&mut tidy);
+            tidy == [value]
+        };
+        let Some(&value) = values.iter().find(|value| !is_there(value)) else { return Ok(()) };
+        let value = if self.kind == Kind::Number(DType::Int8) { i32::from(value as i8) } else { value.into() };
+        Err(argument!("{value} is no {}", self.small_name().unwrap_or_default()))
+    }
+
+    /// The name of an integer with less than a byte.
+    pub fn small_name(&self) -> Option<String> {
+        let sign = if self.kind == Kind::Number(DType::UInt8) { "u" } else { "" };
+        self.bits.map(|bits| format!("{sign}int{bits}"))
+    }
+
     /// The bytes of the value that chunks have which nobody wrote, in the order of this computer.
     pub fn fill(&self, about: &Value) -> Result<Vec<u8>> {
         let size = self.size().unwrap_or(0);
@@ -210,7 +252,11 @@ impl Form {
                 self.swap(&mut fill);
                 Ok(fill)
             }
-            _ if self.inner.is_empty() => self.kind.fill(about),
+            _ if self.inner.is_empty() => {
+                let fill = self.kind.fill(about)?;
+                self.check(&fill)?;
+                Ok(fill)
+            }
             // Raw bytes, or a field that has several numbers.
             _ => match bytes_of(about).filter(|bytes| bytes.len() == size) {
                 Some(fill) => Ok(fill),
