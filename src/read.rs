@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::iter;
 use std::ops::Range;
+use std::slice;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use bolide_base::slow::{WINDOW, is_slow, may_be_very_slow, wait_for_all};
@@ -237,8 +238,9 @@ impl Array {
             _ => spans[0].inside(place[0], self.chunks[0]),
         });
         let (ranges, rows): (Vec<_>, Vec<_>) =
-            inside.map(|(range, inner)| (range, [inner.start..inner.start + inner.count])).unzip();
-        let parts = boxes.iter().zip(&rows).map(|((spans, _), rows)| read.part(place.to_vec(), &spans[axes..], rows));
+            inside.map(|(range, inner)| (range, inner.start..inner.start + inner.count)).unzip();
+        let parts = boxes.iter().zip(&rows);
+        let parts = parts.map(|((spans, _), rows)| read.part(place.to_vec(), &spans[axes..], slice::from_ref(rows)));
         let parts: Vec<_> = parts.collect();
         let all = part::union(&parts);
         let done = Room::with(1, |rooms| {

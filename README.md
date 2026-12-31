@@ -33,17 +33,24 @@ frost.shape  # (10, 721, 1440)
 
 ## Speed
 
-Real files in the memory of the system, on 4 threads of a 2.1 GHz Xeon, next to zarr-python 3.5. The times are
-milliseconds, from `python bench/run.py STORE`.
+Real files in the memory of the system, on 4 threads (4 cores of a cloud machine), next to TensorStore 0.1 and zarr-python
+3.5. The times are the median in milliseconds. The stores and the questions are those of
+[io-harness](https://github.com/astroai/io-harness).
 
-| | zarr-python | torchzarr |
-| --- | ---: | ---: |
-| ERA5, 64 hours of 721 × 1440 (Blosc with LZ4) | 111 | 23 |
-| 16 random hours of it | 34 | 5.6 |
-| 64 random crops of 128 × 128 | 184 | 8.2 |
-| Sentinel-2, a band of 10980 × 10980 (Blosc with Zstandard) | 127 | 33 |
-| a cutout of 256 × 256 | 5.5 | 0.3 |
-| 64 random crops of 128 × 128 | 378 | 4.4 |
+| | zarr-python | TensorStore | torchzarr |
+| --- | ---: | ---: | ---: |
+| ERA5, 32 hours of a map (Blosc with LZ4) | 84 | 79 | 16 |
+| 64 random crops of 128 × 128, one thread | 198 | 46 | 25 |
+| National Water Model, 224 times (Zstandard, 110 MB in each chunk) | 279 | 287 | 76 |
+| 100 random points, one thread | 253 | 283 | 209 |
+| Images of the Sun, 120 in random order (Blosc with Zstandard) | 1637 | 126 | 113 |
+| An embryo under a microscope, in shards | 309 | 59 | 19 |
+| Write 32 maps without a codec | 70 | 92 | 17 |
+| Write 32 maps with Blosc | 155 | 72 | 38 |
+| Write 32 maps with Zstandard, in shards | 1240 | 326 | 326 |
+
+In 49 of 51 timings of that kind, no other library was more than 1% faster than torchzarr. The two others were faster by 5
+and 8%: Blosc written with one thread, and 18 MB of attributes. `python bench/run.py STORE` times a store of your own.
 
 zarr-python has no function for crops, so it reads one after the other. From a server, most of the time is the way there
 and back. What makes a difference there is that `read` and `crops` ask for everything at once.
