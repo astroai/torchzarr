@@ -37,6 +37,7 @@ mod part;
 pub mod python;
 mod read;
 mod write;
+mod zip;
 
 pub use array::Array;
 pub use boxes::ask_all;
@@ -48,4 +49,5 @@ pub use read::Span;
 /// What attributes hold.
 pub use serde_json::Value;
 pub use write::Along;
+pub use zip::Zip;
 pub type Map = serde_json::Map<String, Value>;

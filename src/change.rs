@@ -296,6 +296,9 @@ fn is_node(path: &Path, far: Far) -> Result<bool> {
 
 /// Write the files of a new group or array.
 fn create(path: &Path, files: Descriptions, replaces: bool, far: Far) -> Result<()> {
+    if far.is_none() && path.is_file() {
+        return Err(unsupported!("{}: this is a file, and this version makes folders", path.display()));
+    }
     let is_there = is_node(path, far)?;
     if is_there && !replaces {
         return Err(argument!("{}: there is a group or an array of Zarr already", path.display()));

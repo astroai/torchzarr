@@ -18,7 +18,7 @@ use pyo3::exceptions::{PyKeyError, PyOSError, PyPermissionError, PyTypeError, Py
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 
-use crate::{Along, Array, Form, Kind, Map, Node, Span, Value, ask_all};
+use crate::{Along, Array, Form, Kind, Map, Node, Span, Value, Zip, ask_all};
 use new::New;
 use select::{Boxes, Selection};
 use take::Taken;
@@ -726,11 +726,15 @@ fn open<'py>(
         "r+" => true,
         _ => return Err(PyValueError::new_err(format!("the mode is \"r\" or \"r+\", and not {mode:?}"))),
     };
-    let given = given(source)?;
+    let (given, is_zip) = (given(source)?, source.hasattr("read")?);
     let node = away(source.py(), || match given {
         Given::Path(path) => Node::open(path),
+        // The file system of fsspec for zip files gives the files that are inside.
+        Given::Store(store, name) if is_zip || name.ends_with(".zip") && !name.starts_with("zip://") => {
+            Node::open_from(Arc::new(Zip::open_from(store).map_err(|error| error.at(&name))?), name)
+        }
         Given::Store(store, name) => Node::open_from(store, name),
-        Given::Bytes(_) => Err(no_store()),
+        Given::Bytes(bytes) => Node::open_from(Arc::new(Zip::of_bytes(bytes)?), "a zip file in memory"),
     })?;
     let root = Arc::new(Root { source: source.clone().unbind(), goal, is_writable });
     object(source.py(), &root, node, String::new())
@@ -738,12 +742,15 @@ fn open<'py>(
 
 /// The other stores of Zarr are something to fsspec already.
 fn given(source: &Bound<'_, PyAny>) -> PyResult<Given> {
-    let is_local = source.get_type().name()?.to_str()? == "LocalStore";
-    if is_local { Given::of(&source.getattr("root")?) } else { Given::of(source) }
+    match source.get_type().name()?.to_str()? {
+        "LocalStore" => Given::of(&source.getattr("root")?),
+        "ZipStore" => Given::of(&source.getattr("path")?),
+        _ => Given::of(source),
+    }
 }
 
 fn no_store() -> Error {
-    Error::Argument("a store of Zarr is a path, an address or a mapping, not bytes".into())
+    Error::Argument("new arrays need a path, an address or a mapping".into())
 }
 
 /// Make a new `Group`, for new arrays and other groups. With `overwrite`, a group or an array of Zarr that is

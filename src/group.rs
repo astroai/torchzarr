@@ -16,7 +16,7 @@ use serde_json::value::RawValue;
 
 use crate::error::{damaged, unsupported};
 use crate::far::Files;
-use crate::{Array, Map};
+use crate::{Array, Map, Zip};
 
 /// The largest file with a description. Real ones have some kilobytes.
 pub const LONGEST: u64 = 1 << 26;
@@ -29,8 +29,10 @@ pub enum Node {
 }
 
 impl Node {
+    /// Open a folder, or a zip file with one.
     pub fn open(path: impl Into<PathBuf>) -> Result<Node> {
-        Node::expect(&path.into(), None)
+        let path = path.into();
+        Node::expect(&path, in_zip(&path)?.as_ref())
     }
 
     /// Open something that is not on a disk of this machine.
@@ -131,8 +133,10 @@ pub struct Seen {
 }
 
 impl Group {
+    /// Open a folder, or a zip file with one.
     pub fn open(path: impl Into<PathBuf>) -> Result<Group> {
-        Group::expect(&path.into(), None)
+        let path = path.into();
+        Group::expect(&path, in_zip(&path)?.as_ref())
     }
 
     /// Open a group that is not on a disk of this machine.
@@ -306,6 +310,11 @@ impl Group {
         }
         Ok(self.path.join(name))
     }
+}
+
+/// What is in the zip file at this path, if that is a file.
+fn in_zip(path: &Path) -> Result<Option<Arc<Files>>> {
+    path.is_file().then(|| Files::open(Arc::new(Zip::open(path)?), path)).transpose()
 }
 
 /// The array at a path, if there is one, and which files say so.
