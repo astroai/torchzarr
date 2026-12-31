@@ -567,12 +567,27 @@ fn copy_line<const N: usize>(from: &[u8], out: &mut [u8], (count, near, far): (u
     if count < 2 || near == 0 {
         (0..count).for_each(|i| out[i * far..][..N].copy_from_slice(&from[..N]));
     } else if far == N {
-        let out = out.as_chunks_mut::<N>().0.iter_mut().take(count);
-        out.zip(from.chunks(near)).for_each(|(out, from)| out.copy_from_slice(&from[..N]));
+        let out = &mut out.as_chunks_mut::<N>().0[..count];
+        // For short steps, the compiler makes instructions that take many pieces at once.
+        let done = match near / N {
+            2 if near == 2 * N => copy_steps::<N, 2>(from, out),
+            3 if near == 3 * N => copy_steps::<N, 3>(from, out),
+            4 if near == 4 * N => copy_steps::<N, 4>(from, out),
+            _ => 0,
+        };
+        let from = from[done * near..].chunks(near);
+        out[done..].iter_mut().zip(from).for_each(|(out, from)| out.copy_from_slice(&from[..N]));
     } else {
         let out = out.chunks_mut(far).take(count);
         out.zip(from.chunks(near)).for_each(|(out, from)| out[..N].copy_from_slice(&from[..N]));
     }
+}
+
+/// Copy the first of every `STEP` pieces, and say how many that were. Nothing may follow the last one, which is left then.
+fn copy_steps<const N: usize, const STEP: usize>(from: &[u8], out: &mut [[u8; N]]) -> usize {
+    let from = from.as_chunks::<N>().0.as_chunks::<STEP>().0;
+    out.iter_mut().zip(from).for_each(|(out, from)| *out = from[0]);
+    from.len().min(out.len())
 }
 
 #[cfg(test)]
@@ -609,6 +624,26 @@ mod tests {
                 .collect();
             assert!(has.iter().all(|&i| block(i).any(is_wanted)));
             assert_eq!(wanted.blocks(size), has);
+        }
+    }
+
+    #[test]
+    fn pieces_go_where_they_belong() {
+        let from: Vec<u8> = (0..=255).cycle().take(4000).collect();
+        for size in [1, 2, 3, 4, 8, 16] {
+            for (step, count) in (1..=5).flat_map(|step| [0, 1, 2, 7, 40].map(|count| (step, count))) {
+                for far in [size, size + 3] {
+                    // Nothing follows the last piece.
+                    let end = if count == 0 { 0 } else { (count - 1) * step * size + size };
+                    let mut out = vec![0; count * far];
+                    copy_pieces(&from[..end], &mut out, size, (count, step * size, far));
+                    let mut wanted = vec![0; count * far];
+                    for i in 0..count {
+                        wanted[i * far..][..size].copy_from_slice(&from[i * step * size..][..size]);
+                    }
+                    assert_eq!(out, wanted, "{count} pieces of {size}, one of {step}, {far}");
+                }
+            }
         }
     }
 }
