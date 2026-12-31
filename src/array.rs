@@ -1,5 +1,6 @@
 //! Descriptions of arrays: shapes, chunks, types and names of the axes.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::iter;
 use std::path::{Path, PathBuf};
@@ -20,6 +21,7 @@ use crate::form::Form;
 use crate::kept::Kept;
 use crate::kind::Kind;
 use crate::read::Span;
+use crate::uneven::Uneven;
 
 /// Neither more bytes nor more pieces of text than these are the names of something.
 pub const LONGEST_TEXT: usize = 1 << 26;
@@ -34,8 +36,13 @@ pub struct Array {
     /// The names of the axes, if the file has them.
     pub dimensions: Vec<String>,
     pub attributes: Map,
-    /// The shape of every chunk. Those at the ends of the axes reach over them.
+    /// The shape of every chunk. Those at the ends of the axes reach over them. If they are not all the same, this is the
+    /// longest one along each axis.
     pub(crate) chunks: Vec<usize>,
+    /// If files are not all as long as the others: chunks, or shards.
+    pub(crate) uneven: Option<Arc<Uneven>>,
+    /// The numbers of the first file, if this is a part of an array with such files.
+    first: Vec<usize>,
     pub(crate) is_version_2: bool,
     /// If files have many chunks each.
     pub(crate) shards: Option<Arc<Shards>>,
@@ -82,6 +89,8 @@ impl Array {
             dimensions: dimensions.map(|names| texts(names)).unwrap_or_default(),
             attributes,
             chunks: lengths(about.get("chunks"))?,
+            uneven: None,
+            first: Vec::new(),
             is_version_2: true,
             shards: None,
             prefix: "",
@@ -102,17 +111,21 @@ impl Array {
     }
 
     pub(crate) fn version_3(path: &Path, about: &Value) -> Result<Array> {
-        let grid = about.pointer("/chunk_grid/name").and_then(Value::as_str);
-        if grid != Some("regular") {
-            return Err(unsupported!("the chunks lie in the grid {grid:?}"));
-        }
         let has_transformers = |list: &Vec<Value>| !list.is_empty();
         if about.get("storage_transformers").and_then(Value::as_array).is_some_and(has_transformers) {
             return Err(unsupported!("chunks are stored in a way of their own"));
         }
         let form = Form::version_3(about.get("data_type").unwrap_or(&Value::Null))?;
         let shape = lengths(about.get("shape"))?;
-        let mut chunks = lengths(about.pointer("/chunk_grid/configuration/chunk_shape"))?;
+        let grid = about.get("chunk_grid").unwrap_or(&Value::Null);
+        let (mut chunks, uneven) = match grid.get("name").and_then(Value::as_str) {
+            Some("regular") => (lengths(grid.pointer("/configuration/chunk_shape"))?, None),
+            Some("rectilinear") => {
+                let uneven = Uneven::parse(grid, &shape)?;
+                (uneven.longest(), Some(Arc::new(uneven)))
+            }
+            name => return Err(unsupported!("the chunks lie in the grid {name:?}")),
+        };
         let fill = form.fill(about.get("fill_value").unwrap_or(&Value::Null))?;
         // Text of any length has no bytes that a chunk could be filled with.
         let filler = if form.kind.is_any_length() { &[] } else { &*fill };
@@ -122,6 +135,9 @@ impl Array {
                 let about = shard.get("configuration").unwrap_or(&Value::Null);
                 let sharding = Sharding::parse(about, shape.len(), &form, filler)?;
                 let (inner, codecs) = (sharding.chunk.clone(), sharding.codecs.clone());
+                if uneven.as_ref().is_some_and(|uneven| !uneven.is_filled_by(&inner)) {
+                    return Err(damaged!("chunks of {inner:?} do not fill every shard"));
+                }
                 shards = Some(Arc::new(Shards::new(sharding, &shape, &chunks)?));
                 chunks = inner;
                 codecs
@@ -144,6 +160,8 @@ impl Array {
             dimensions: names.map(|names| texts(names)).unwrap_or_default(),
             attributes: about.get("attributes").and_then(Value::as_object).cloned().unwrap_or_default(),
             chunks,
+            uneven,
+            first: Vec::new(),
             is_version_2: false,
             shards,
             prefix,
@@ -194,24 +212,66 @@ impl Array {
             form: field.form.clone(),
             fill: self.fill[field.bytes()].to_vec(),
             start: self.start + field.start,
+            uneven: self.uneven_again(),
             ..self.clone()
         })
     }
 
     /// The same for a description with another shape.
     pub(crate) fn with_shape(&self, shape: &[usize]) -> Result<Array> {
-        let shards = self.shards.as_ref().map(|shards| {
-            let whole: Vec<_> = shards.counts().iter().zip(&self.chunks).map(|(count, chunk)| count * chunk).collect();
-            Shards::new(shards.sharding.clone(), shape, &whole).map(Arc::new)
-        });
-        let array = Array { shape: shape.to_vec(), shards: shards.transpose()?, kept: Arc::default(), ..self.clone() };
-        // It is in the order of the file already.
-        let fill = array.fill.clone();
-        Ok(Array { fill, ..array.checked()? })
+        let uneven = self.uneven.as_ref().map(|uneven| uneven.with_shape(shape)).transpose()?;
+        let files = uneven.as_ref().map_or_else(|| self.files().to_vec(), Uneven::longest);
+        let array = self.with_files(shape.to_vec(), &files)?;
+        Ok(Array {
+            uneven: uneven.map(Arc::new),
+            first: self.first.clone(),
+            attributes: self.attributes.clone(),
+            dimensions: self.dimensions.clone(),
+            ..array
+        })
+    }
+
+    /// The part of this shape with all chunks that are in files with the shape `files`, the first of which has these
+    /// numbers.
+    pub(crate) fn part(&self, shape: Vec<usize>, files: &[usize], first: Vec<usize>) -> Result<Array> {
+        Ok(Array { first, ..self.with_files(shape, files)? })
+    }
+
+    /// An array with files of another shape, and no more than what is needed to read and to write them.
+    fn with_files(&self, shape: Vec<usize>, files: &[usize]) -> Result<Array> {
+        let shards = self.shards.as_ref().map(|shards| Shards::new(shards.sharding.clone(), &shape, files));
+        let array = Array {
+            path: self.path.clone(),
+            shape,
+            form: self.form.clone(),
+            dimensions: Vec::new(),
+            attributes: Map::new(),
+            chunks: if self.shards.is_some() { self.chunks.clone() } else { files.to_vec() },
+            uneven: None,
+            first: Vec::new(),
+            is_version_2: self.is_version_2,
+            shards: shards.transpose()?.map(Arc::new),
+            prefix: self.prefix,
+            separator: self.separator,
+            codecs: self.codecs.clone(),
+            stored: self.stored,
+            start: self.start,
+            fill: self.fill.clone(),
+            has_fill: self.has_fill,
+            kept: Arc::default(),
+            far: self.far.clone(),
+        };
+        // The value for chunks that nobody wrote is in the order of the file already.
+        Ok(Array { fill: self.fill.clone(), ..array.checked()? })
+    }
+
+    /// The same chunks for something else that does not know them yet.
+    fn uneven_again(&self) -> Option<Arc<Uneven>> {
+        self.uneven.as_ref().map(|uneven| Arc::new(uneven.again()))
     }
 
     pub(crate) fn in_store(self, far: Option<&Arc<Files>>) -> Array {
-        Array { far: far.cloned(), ..self }
+        Array { far: far.cloned(), uneven: self.uneven_again(), ..self }
     }
 
     pub fn path(&self) -> &Path {
@@ -231,15 +291,42 @@ impl Array {
         self.len() == 0
     }
 
-    /// The shape of a chunk, which is the smallest part that can be unpacked, apart from the blocks of Blosc.
+    /// The shape of a chunk, which is the smallest part that can be unpacked, apart from the blocks of Blosc. If they are
+    /// not all the same, this has the length of the longest one along each axis.
     pub fn chunks(&self) -> &[usize] {
         &self.chunks
     }
 
-    /// The shape of the part that is one file, if that has several chunks.
+    /// How many values a chunk has.
+    pub(crate) fn chunk_len(&self) -> usize {
+        self.chunks.iter().product()
+    }
+
+    /// The shape of the part that is one file, if that has several chunks. If they are not all the same, this has the
+    /// length of the longest one along each axis.
     pub fn shards(&self) -> Option<Vec<usize>> {
         let shards = self.shards.as_ref()?;
         Some(shards.counts().iter().zip(&self.chunks).map(|(count, chunk)| count * chunk).collect())
+    }
+
+    /// The shape of a file.
+    pub(crate) fn files(&self) -> Cow<'_, [usize]> {
+        self.shards().map_or(Cow::Borrowed(&*self.chunks), Cow::Owned)
+    }
+
+    /// Whether files have different sizes, and not only those at the ends of the axes.
+    pub fn is_uneven(&self) -> bool {
+        self.uneven.is_some()
+    }
+
+    /// How long all files are along each axis, as far as they are inside of the array, if they are not all the same. If
+    /// there are more than `most` along an axis, this is an error.
+    pub fn lengths(&self, most: usize) -> Result<Option<Vec<Vec<usize>>>> {
+        let lengths = self.uneven.as_ref().map(|uneven| {
+            let lengths = uneven.lengths(most);
+            lengths.ok_or_else(|| unsupported!("{}: there are more than {most} chunks", self.path.display()))
+        });
+        lengths.transpose()
     }
 
     /// The bytes of the number that chunks have which nobody wrote, if the file names one. Often it also stands for a
@@ -297,7 +384,7 @@ impl Array {
             if i > 0 {
                 name.push(self.separator);
             }
-            name.push_str(&number.to_string());
+            name.push_str(&(number + self.first.get(i).unwrap_or(&0)).to_string());
         }
         if numbers.is_empty() {
             // An array without axes has one chunk.
@@ -334,7 +421,7 @@ impl Array {
     /// No chunk that is right has more bytes in its file than this.
     pub(crate) fn most_bytes(&self) -> usize {
         match self.form.kind.is_any_length() {
-            false => self.codecs.most_bytes(self.stored * self.chunks.iter().product::<usize>()),
+            false => self.codecs.most_bytes(self.stored * self.chunk_len()),
             true => LONGEST_TEXT,
         }
     }
@@ -388,6 +475,12 @@ impl Array {
         if places.len() > MOST_TEXTS {
             return Err(unsupported!("there are {} pieces of text", places.len()));
         }
+        if let Some(place) = places.iter().find(|&&place| place >= self.len() as u64) {
+            return Err(argument!("there is no value {place} of {}", self.len()));
+        }
+        if let Some(uneven) = &self.uneven {
+            return uneven.any_length(self, places, threads);
+        }
         // What is wanted of each chunk: where that is there, and where it goes.
         let mut chunks = BTreeMap::<Vec<usize>, Vec<(usize, usize)>>::new();
         for (to, &place) in places.iter().enumerate() {
@@ -399,9 +492,6 @@ impl Array {
                 chunk[axis] = i / self.chunks[axis];
                 inside += i % self.chunks[axis] * step;
                 step *= self.chunks[axis];
-            }
-            if rest > 0 {
-                return Err(argument!("there is no value {place} of {}", self.len()));
             }
             chunks.entry(chunk).or_default().push((inside, to));
         }

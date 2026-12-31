@@ -14,7 +14,7 @@ use crate::far::Files;
 const BYTES: usize = 256 << 20;
 /// But no fewer of them than this, and no more. A server answers the first question no later if there are many.
 const FEWEST: usize = 4;
-const MOST: usize = 128;
+pub const MOST: usize = 128;
 /// So many tables of shards are asked for at the same time. Mostly there are fewer.
 const TABLES: usize = 1024;
 

@@ -24,6 +24,9 @@ use select::{Boxes, Selection};
 use take::Taken;
 use values::Values;
 
+/// Nobody wants a longer list of the lengths of chunks.
+const MOST_FILES: usize = 1 << 24;
+
 /// What was given to `open`, for another process, and what to make of it.
 struct Root {
     source: Py<PyAny>,
@@ -249,16 +252,20 @@ impl Dataset {
         self.array.get().form.time.clone()
     }
 
-    /// The shape of the parts that are compressed on their own.
+    /// The shape of the parts that are compressed on their own. If they do not all have the same, there is a tuple for each
+    /// axis, with the length of every chunk.
     #[getter]
     fn chunks<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        PyTuple::new(py, self.array.get().chunks())
+        let array = self.array.get();
+        if array.shards().is_none() { lengths(py, &array, array.chunks()) } else { PyTuple::new(py, array.chunks()) }
     }
 
-    /// The shape of what one file has, if it has several chunks, or None.
+    /// The shape of what one file has, if it has several chunks, or None. If they do not all have the same, this is as for
+    /// `chunks`.
     #[getter]
     fn shards<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyTuple>>> {
-        self.array.get().shards().map(|shards| PyTuple::new(py, shards)).transpose()
+        let array = self.array.get();
+        array.shards().map(|shards| lengths(py, &array, &shards)).transpose()
     }
 
     /// The names of the axes, if the file has them.
@@ -395,13 +402,21 @@ impl Dataset {
         let (array, dtype) = (self.array.get(), self.dtype());
         let shape = &array.shape;
         let place = iter::once(&self.place).chain(&self.fields).map(|name| format!("{name:?}")).collect::<Vec<_>>();
-        format!("<torchzarr.Dataset {}: shape {shape:?}, chunks {:?}, dtype {dtype}>", place.join(" "), array.chunks())
+        let of = if array.is_uneven() { "of at most " } else { "" };
+        let chunks = array.chunks();
+        format!("<torchzarr.Dataset {}: shape {shape:?}, chunks {of}{chunks:?}, dtype {dtype}>", place.join(" "))
     }
 
     /// For another process, which opens the store again.
     fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         reduce(py, &self.root, &self.place, &self.fields)
     }
+}
+
+/// The shape of all files, or the lengths of each along every axis.
+fn lengths<'py>(py: Python<'py>, array: &Array, all: &[usize]) -> PyResult<Bound<'py, PyTuple>> {
+    let Some(lengths) = array.lengths(MOST_FILES)? else { return PyTuple::new(py, all) };
+    PyTuple::new(py, lengths.into_iter().map(|lengths| PyTuple::new(py, lengths)).collect::<PyResult<Vec<_>>>()?)
 }
 
 fn write(array: &Array, places: &[Along], taken: &Taken, threads: usize) -> bolide_base::Result<()> {

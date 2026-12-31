@@ -5,6 +5,7 @@ use bolide_far::Asked;
 
 use crate::error::argument;
 use crate::read::chunks_of;
+use crate::uneven::Requests;
 use crate::{Array, Span, ahead};
 
 /// The chunks that a box needs, where it is, and the memory for it.
@@ -26,6 +27,10 @@ impl Array {
         boxes.iter().try_for_each(|spans| self.check(0, spans))?;
         if bytes == 0 {
             return Ok(());
+        }
+        if self.uneven.is_some() {
+            let all = boxes.iter().zip(out.chunks_mut(bytes)).collect();
+            return slow::run_each(all, threads.min(pool::available()).max(1), |(spans, out)| self.read(spans, out, 1));
         }
         // Boxes from the same chunks follow each other, so that what is unpacked for one can serve the next.
         let mut jobs: Vec<_> = boxes
@@ -55,7 +60,7 @@ impl Array {
         };
         let Some(far) = &self.far else { return read(jobs) };
         // A server gets the questions of many boxes at once. The answers stay for as long as these boxes need them.
-        let window = ahead::window(self.stored * self.chunks().iter().product::<usize>());
+        let window = ahead::window(self.stored * self.chunk_len());
         let mut jobs = jobs.into_iter().peekable();
         while jobs.peek().is_some() {
             let (mut some, mut places) = (Vec::new(), Vec::new());
@@ -82,6 +87,14 @@ impl Array {
 /// Ask for what rows of several arrays need, as [`Array::ask_rows`] does for one: the array, the number of the first axes
 /// that the rows are for, the rows, and a span of every other axis. Whoever reads them has to keep the answers until then.
 pub fn ask_all(parts: &[(&Array, usize, &[u64], &[Span])]) -> Vec<Asked> {
+    // If the chunks have different sizes, some of them are an array each.
+    let uneven = parts.iter().filter_map(|&(array, axes, rows, section)| {
+        array.check_rows(axes, rows, section).ok()?;
+        Some(array.uneven.as_ref()?.requests(array, axes, rows, section))
+    });
+    let uneven: Vec<_> = uneven.collect();
+    let parts = parts.iter().copied().filter(|part| part.0.uneven.is_none());
+    let parts: Vec<_> = parts.chain(uneven.iter().flat_map(Requests::each)).collect();
     let far = parts.iter().filter_map(|&(array, axes, rows, section)| {
         let far = array.far.as_ref()?;
         Some((array, far, array.places_ahead(axes, rows, section, parts.len())))

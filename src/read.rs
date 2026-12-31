@@ -13,13 +13,13 @@ use bolide_base::{Element, Result, Version, pool};
 use bolide_far::Asked;
 use bolide_gather::{Block, Encoding, Gather, Goal, Origin, each_part, meanwhile, past_the_cache};
 
-use crate::Array;
 use crate::ahead::{self, Ahead};
 use crate::chunk::{Chunk, Opened};
 use crate::codec::{Codec, Desk, Layout, MOST_KEPT, PART, Room, fetch};
 use crate::error::{argument, damaged, unsupported};
 use crate::kept::Found;
 use crate::part::{self, Cursor, Part, Run, Source, Target, Values, Wanted};
+use crate::{Array, ask_all};
 
 /// With more tasks than this for each thread, it is worth to find out first how slow the files are, and it does not matter
 /// that some threads get one more.
@@ -57,7 +57,11 @@ impl Span {
 
     /// The places of this span that lie in a chunk: which of them these are, and where they are in the chunk.
     fn inside(&self, chunk: usize, length: usize) -> (Range<usize>, Span) {
-        let (begin, end) = (chunk * length, (chunk + 1) * length);
+        self.within(chunk * length..(chunk + 1) * length)
+    }
+
+    /// The same for any part of the axis.
+    pub(crate) fn within(&self, Range { start: begin, end }: Range<usize>) -> (Range<usize>, Span) {
         let before = |place: usize| place.saturating_sub(self.start).div_ceil(self.step).min(self.count);
         let range = before(begin)..before(end);
         let inner = Span {
@@ -151,7 +155,17 @@ impl Array {
     /// counted as if those first axes were one: with 10 times and 45 baselines, row 50 is time 1 and baseline 5.
     pub fn read_rows(&self, axes: usize, rows: &[u64], section: &[Span], out: &mut [u8], threads: usize) -> Result<()> {
         let mut read = self.read_of(axes, rows, section)?;
-        read.all(out, threads).map_err(|error| error.at(self.path().display()))
+        let wanted = rows.len() * section.iter().map(|span| span.count).product::<usize>() * read.out_size;
+        if out.len() != wanted {
+            return Err(argument!("{}: {wanted} bytes do not fit into {}", self.path().display(), out.len()));
+        }
+        let threads = threads.min(pool::available()).max(1);
+        let done = match &self.uneven {
+            _ if out.is_empty() => Ok(()),
+            Some(uneven) => uneven.read(self, axes, rows, section, out, threads),
+            None => read.all(out, threads),
+        };
+        done.map_err(|error| error.at(self.path().display()))
     }
 }
 
@@ -159,8 +173,11 @@ impl Array {
     /// Ask for the first chunks, which are all of a small array: the server, or the system if reads are slow at the moment.
     /// What comes from a server is only there for as long as somebody has the answer.
     pub fn ask(&self) -> Vec<Asked> {
+        if let Some(uneven) = &self.uneven {
+            return uneven.first(self).iter().flat_map(|part| part.ask()).collect();
+        }
         // Nobody knows how long text is, but chunks of it are short.
-        let bytes = self.size().map_or(0, |_| self.stored * self.chunks.iter().product::<usize>());
+        let bytes = self.size().map_or(0, |_| self.stored * self.chunk_len());
         let (places, opened) = (self.places().take(ahead::window(bytes)), self.opened());
         if let Some(far) = &self.far {
             let asked = self.ask_for(far, &places.collect::<Vec<_>>(), &opened);
@@ -177,6 +194,7 @@ impl Array {
     /// Ask in the same way for the chunks that [`Array::read_rows`] needs for the same, but for no more than makes sense.
     pub fn ask_rows(&self, axes: usize, rows: &[u64], section: &[Span]) -> Vec<Asked> {
         match &self.far {
+            _ if self.uneven.is_some() => ask_all(&[(self, axes, rows, section)]),
             Some(far) => {
                 let places = self.places_ahead(axes, rows, section, 1);
                 let asked = self.ask_for(far, &places, &self.opened());
@@ -203,12 +221,18 @@ impl Array {
         files.filter(|place| !self.is_here(place)).take(ahead::window(read.chunk_bytes()).div_ceil(sharing)).collect()
     }
 
-    fn read_of<'a>(&'a self, axes: usize, rows: &'a [u64], section: &'a [Span]) -> Result<Read<'a>> {
+    /// Whether these rows of the first `axes` axes are there, and a section of the others.
+    pub(crate) fn check_rows(&self, axes: usize, rows: &[u64], section: &[Span]) -> Result<()> {
         self.check(axes, section)?;
         let count = self.shape[..axes].iter().product::<usize>() as u64;
         if let Some(row) = rows.iter().find(|&&row| row >= count) {
             return Err(argument!("{}: there is no row {row}, because there are {count}", self.path().display()));
         }
+        Ok(())
+    }
+
+    fn read_of<'a>(&'a self, axes: usize, rows: &'a [u64], section: &'a [Span]) -> Result<Read<'a>> {
+        self.check_rows(axes, rows, section)?;
         Ok(Read { array: self, axes, rows, section, size: self.stored, out_size: self.size()?, opened: self.opened() })
     }
 }
@@ -228,13 +252,6 @@ struct Read<'a> {
 impl Read<'_> {
     fn all(&mut self, out: &mut [u8], threads: usize) -> Result<()> {
         let row_bytes = self.out_size * self.section.iter().map(|span| span.count).product::<usize>();
-        if out.len() != self.rows.len() * row_bytes {
-            return Err(argument!("{} bytes do not fit into {}", self.rows.len() * row_bytes, out.len()));
-        }
-        if out.is_empty() {
-            return Ok(());
-        }
-        let threads = threads.min(pool::available()).max(1);
         let (tasks, way) = self.tasks(out, row_bytes, threads);
         if let Some(far) = &self.array.far {
             let places = tasks.iter().flat_map(|task| self.chunks(&task.place, &self.section_of(&task.range)));
@@ -283,7 +300,7 @@ impl Read<'_> {
     }
 
     fn chunk_bytes(&self) -> usize {
-        self.array.chunks.iter().product::<usize>() * self.size
+        self.array.chunk_len() * self.size
     }
 
     /// Nobody asks for more chunks than this before the first of them is read.

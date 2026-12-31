@@ -65,10 +65,27 @@ impl Along {
         Along::Span(Span::first(length))
     }
 
-    fn count(&self) -> usize {
+    pub(crate) fn count(&self) -> usize {
         match self {
             Along::Span(span) => span.count,
             Along::List(places) => places.len(),
+        }
+    }
+
+    /// Refuse what is not inside of an axis of this length.
+    pub(crate) fn check(&self, length: usize) -> Result<()> {
+        let outside = |place: &dyn std::fmt::Display| argument!("{place} is not inside of an axis of {length}");
+        match self {
+            Along::Span(span) => {
+                let last = span.count.saturating_sub(1).checked_mul(span.step);
+                let last = last.and_then(|last| last.checked_add(span.start));
+                let is_outside = span.step == 0 || span.count > 0 && last.is_none_or(|last| last >= length);
+                if is_outside { Err(outside(&format!("{span:?}"))) } else { Ok(()) }
+            }
+            Along::List(places) => {
+                let place = places.iter().find(|&&place| place >= length as u64);
+                place.map_or(Ok(()), |place| Err(outside(place)))
+            }
         }
     }
 
@@ -83,12 +100,9 @@ impl Along {
                 _ => runs.push(Run { from, to, count }),
             }
         };
-        let outside = |place: &dyn std::fmt::Display| argument!("{place} is not inside of an axis of {length}");
+        self.check(length)?;
         match self {
             Along::Span(span) if span.step == 1 => {
-                if span.start.checked_add(span.count).is_none_or(|end| end > length) {
-                    return Err(outside(&format!("{span:?}")));
-                }
                 let (mut place, end) = (span.start, span.start + span.count);
                 while place < end {
                     let count = (chunk - place % chunk).min(end - place);
@@ -96,20 +110,8 @@ impl Along {
                     place += count;
                 }
             }
-            Along::Span(span) => {
-                let last = span.count.saturating_sub(1).checked_mul(span.step);
-                let last = last.and_then(|last| last.checked_add(span.start));
-                if span.step == 0 || span.count > 0 && last.is_none_or(|last| last >= length) {
-                    return Err(outside(&format!("{span:?}")));
-                }
-                (0..span.count).for_each(|i| add(i, span.start + i * span.step, 1));
-            }
-            Along::List(places) => {
-                for (i, &place) in places.iter().enumerate() {
-                    let place = usize::try_from(place).ok().filter(|&place| place < length);
-                    add(i, place.ok_or_else(|| outside(&places[i]))?, 1);
-                }
-            }
+            Along::Span(span) => (0..span.count).for_each(|i| add(i, span.start + i * span.step, 1)),
+            Along::List(places) => places.iter().enumerate().for_each(|(i, &place)| add(i, place as usize, 1)),
         }
         let slab = |(number, runs): (usize, Vec<Run>)| {
             let most = chunk.min(length - number * chunk);
@@ -196,7 +198,7 @@ impl Piece<'_> {
 }
 
 /// The values of a write.
-enum Values<'a> {
+pub enum Values<'a> {
     /// In the order of bytes of this computer.
     Bytes(&'a [u8]),
     AnyLength(&'a [Vec<u8>]),
@@ -230,17 +232,23 @@ impl Array {
         if shape.len() != self.shape.len() || wanted != Some(found) {
             return Err(argument!("{found} bytes or texts are no values for {shape:?} places of {:?}", self.shape));
         }
+        let threads = if bytes < FOR_THREADS { 1 } else { threads.min(pool::available()).max(1) };
+        if let Some(uneven) = &self.uneven {
+            return uneven.write(self, places, &values, threads);
+        }
         let axes = places.iter().zip(&self.chunks).zip(&self.shape);
         let slabs = axes.map(|((along, &chunk), &length)| along.slabs(chunk, length)).collect::<Result<Vec<_>>>()?;
-        let threads = if bytes < FOR_THREADS { 1 } else { threads.min(pool::available()).max(1) };
         Write { array: self, shape, values, fill: self.native_fill() }.all(&slabs, threads)
     }
 
     /// Take away what chunks have behind the ends of the array, for somebody who makes it longer again.
     pub(crate) fn trim(&self, threads: usize) -> Result<()> {
+        if let Some(uneven) = &self.uneven {
+            return uneven.cut(self).try_for_each(|part| part?.trim(threads));
+        }
         let values = if self.form.kind.is_any_length() { Values::AnyLength(&[]) } else { Values::Bytes(&[]) };
         let write = Write { array: self, shape: vec![0; self.shape.len()], values, fill: self.native_fill() };
-        let files = self.shards().unwrap_or_else(|| self.chunks.clone());
+        let files = self.files();
         for axis in (0..self.shape.len()).filter(|&axis| !self.shape[axis].is_multiple_of(files[axis])) {
             let slabs = self.shape.iter().zip(&self.chunks).enumerate().map(|(other, (&length, &chunk))| {
                 let last = length.div_ceil(chunk);
@@ -383,7 +391,7 @@ impl Write<'_> {
     /// The bytes that the values of one file have.
     fn bytes_of_file(&self) -> usize {
         let chunks = self.array.shards.as_ref().map_or(1, |shards| shards.counts().iter().product());
-        self.array.stored * self.array.chunks.iter().product::<usize>() * chunks
+        self.array.stored * self.array.chunk_len() * chunks
     }
 
     /// No file that is right has more bytes than this.
@@ -459,7 +467,7 @@ impl Write<'_> {
     /// The same for a chunk, which is all of its file if there are no shards.
     fn pack(&self, piece: &Piece, old: Option<&[u8]>, press: &mut Press, out: &mut Buffer) -> Result<bool> {
         let array = self.array;
-        let count = array.chunks.iter().product::<usize>();
+        let count = array.chunk_len();
         let old = old.filter(|_| !piece.is_covered());
         let bytes = match self.values {
             Values::Bytes(bytes) => bytes,

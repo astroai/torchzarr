@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use crate::error::argument;
 use crate::filter::Filter;
 use crate::kind::text_of;
+use crate::uneven::{self, Edges};
 use crate::{Form, Kind, Map};
 
 /// The files that describe something, and what is in them.
@@ -20,6 +21,9 @@ pub struct New {
     pub chunks: Option<Vec<usize>>,
     /// The shape of what one file has, if that is several chunks. Only version 3 has this.
     pub shards: Option<Vec<usize>>,
+    /// The lengths of the files along each axis, if they are not all the same. A file has a single chunk, or several if
+    /// there is a shape for `chunks`. Only version 3 has this, and not everybody reads it.
+    pub edges: Option<Vec<Edges>>,
     /// What happens to every chunk before it is written, or what Zarr itself does if nobody says anything. Each is a name,
     /// or an object as in the descriptions of either version.
     pub codecs: Option<Vec<Value>>,
@@ -45,6 +49,7 @@ impl New {
             shape: shape.to_vec(),
             chunks: None,
             shards: None,
+            edges: None,
             codecs: None,
             fill: Value::Null,
             is_reversed: false,
@@ -68,6 +73,11 @@ impl New {
         let is_known = matches!((version, self.separator), (2 | 3, None | Some('.' | '/')));
         if !is_known {
             return Err(argument!("there is no version {version} of Zarr with the separator {:?}", self.separator));
+        }
+        if self.edges.is_some() && (version == 2 || self.shards.is_some()) {
+            return Err(argument!(
+                "only version 3 of Zarr has chunks or shards of different sizes, and one or the other"
+            ));
         }
         let chunks = self.chunks.clone().unwrap_or_else(|| self.usual_chunks());
         let fill = self.form.fill(&self.fill)?;
@@ -140,11 +150,21 @@ impl New {
 
     fn version_3(&self, chunks: Vec<usize>, fill: &[u8]) -> Result<Files> {
         let mut codecs = self.codecs_3()?;
-        let mut whole = chunks.clone();
+        let mut grid = json!({"name": "regular", "configuration": {"chunk_shape": chunks}});
         if let Some(shards) = &self.shards {
             if shards.iter().zip(&chunks).any(|(shard, chunk)| !shard.is_multiple_of(*chunk)) {
                 return Err(argument!("chunks of {chunks:?} do not fill shards of {shards:?}"));
             }
+            grid = json!({"name": "regular", "configuration": {"chunk_shape": shards}});
+        }
+        if let Some(edges) = &self.edges {
+            let uneven = uneven::check(edges, &self.shape)?;
+            if self.chunks.is_some() && !uneven.is_filled_by(&chunks) {
+                return Err(argument!("chunks of {chunks:?} do not fill every shard"));
+            }
+            grid = uneven.describe();
+        }
+        if self.shards.is_some() || self.edges.is_some() && self.chunks.is_some() {
             let about = json!({
                 "chunk_shape": chunks,
                 "codecs": codecs,
@@ -152,14 +172,13 @@ impl New {
                 "index_location": "end",
             });
             codecs = vec![json!({"name": "sharding_indexed", "configuration": about})];
-            whole.clone_from(shards);
         }
         let mut about = json!({
             "zarr_format": 3,
             "node_type": "array",
             "shape": self.shape,
             "data_type": self.form.name_3()?,
-            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": whole}},
+            "chunk_grid": grid,
             "chunk_key_encoding": {
                 "name": "default",
                 "configuration": {"separator": self.separator.unwrap_or('/').to_string()},

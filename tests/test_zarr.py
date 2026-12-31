@@ -480,7 +480,7 @@ def test_values_of_chunks_that_nobody_wrote(tmp_path, version, dtype, fill, valu
         (3, {"data_type": "float16", "fill_value": "0x12345"}, "of empty chunks is no float16"),
         (3, {"data_type": "float8_e4m3fn"}, 'there is no type "float8_e4m3fn"'),
         (3, {"data_type": {"name": "fixed_length_utf32"}}, "text needs a length"),
-        (3, {"chunk_grid": {"name": "rectilinear"}}, "the chunks lie in the grid"),
+        (3, {"chunk_grid": {"name": "other"}}, "the chunks lie in the grid"),
         (3, {"storage_transformers": [{"name": "other"}]}, "chunks are stored in a way of their own"),
         (3, {"chunk_key_encoding": {"name": "other"}}, "the files of chunks have other names"),
     ],

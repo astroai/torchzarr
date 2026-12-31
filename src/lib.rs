@@ -36,6 +36,7 @@ mod part;
 #[cfg(feature = "python")]
 pub mod python;
 mod read;
+mod uneven;
 mod write;
 mod zip;
 
@@ -48,6 +49,7 @@ pub use kind::Kind;
 pub use read::Span;
 /// What attributes hold.
 pub use serde_json::Value;
+pub use uneven::Edges;
 pub use write::Along;
 pub use zip::Zip;
 pub type Map = serde_json::Map<String, Value>;

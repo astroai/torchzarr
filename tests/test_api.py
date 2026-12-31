@@ -238,8 +238,10 @@ def test_libraries_and_devices(store):
     assert torch.equal(found, wanted)
     with pytest.raises(TypeError, match="device is for tensors of PyTorch"):
         torchzarr.open(store, "numpy", "cuda")
-    with pytest.raises(ValueError, match="mapping"):
+    with pytest.raises(OSError, match="no zip file"):
         torchzarr.open(b"PK")
+    with pytest.raises(TypeError, match="takes a path"):
+        torchzarr.open(5)
 
 
 def test_a_description_that_changes(tmp_path):

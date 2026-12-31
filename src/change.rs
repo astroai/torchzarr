@@ -238,19 +238,22 @@ impl Array {
         }
         edit.about.insert("shape".into(), json!(shape));
         let new = old.with_shape(&shape)?;
+        if let Some(uneven) = &new.uneven {
+            edit.about.insert("chunk_grid".into(), uneven.describe());
+        }
         write(&new, &old.shape)?;
         edit.write(far)?;
         if shape.iter().zip(&old.shape).any(|(new, old)| new < old) {
-            old.remove_outside(&shape)?;
+            old.remove_outside(&new)?;
             new.trim(threads)?;
         }
         Array::expect(path, far)
     }
 
-    /// Remove all files that have nothing which is inside of this shape.
-    fn remove_outside(&self, shape: &[usize]) -> Result<()> {
-        let staying = self.files(shape);
-        let outside = places(self.files(&self.shape)).filter(|place| place.iter().zip(&staying).any(|(i, n)| i >= n));
+    /// Remove all files that the same array with another shape does not have.
+    fn remove_outside(&self, new: &Array) -> Result<()> {
+        let staying = new.count_files();
+        let outside = places(self.count_files()).filter(|place| place.iter().zip(&staying).any(|(i, n)| i >= n));
         let mut paths = outside.map(|place| self.path_named(&place));
         match &self.far {
             Some(far) => far.delete(paths),
@@ -258,10 +261,10 @@ impl Array {
         }
     }
 
-    /// How many files with chunks an array of this shape has along each axis.
-    fn files(&self, shape: &[usize]) -> Vec<usize> {
-        let files = self.shards().unwrap_or_else(|| self.chunks.clone());
-        shape.iter().zip(files).map(|(length, file)| length.div_ceil(file)).collect()
+    /// How many files with chunks it has along each axis.
+    fn count_files(&self) -> Vec<usize> {
+        let count = || self.shape.iter().zip(&*self.files()).map(|(length, file)| length.div_ceil(*file)).collect();
+        self.uneven.as_ref().map_or_else(count, |uneven| uneven.counts())
     }
 }
 
@@ -336,7 +339,7 @@ fn remove_from(path: &Path, far: &Arc<Files>) -> Result<()> {
     let names = if let Some(Node::Group(group)) = &node { group.names()? } else { Vec::new() };
     far.delete(SIGNS.iter().chain(&OTHERS).map(|name| path.join(name)))?;
     if let Some(Node::Array(array)) = &node {
-        far.delete(places(array.files(&array.shape)).map(|place| array.path_named(&place)))?;
+        far.delete(places(array.count_files()).map(|place| array.path_named(&place)))?;
     }
     names.iter().try_for_each(|name| remove_from(&path.join(name), far))
 }
