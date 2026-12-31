@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "torchzarr"
 version = "0.1.0"
-description = "Reads arrays of Zarr, and parts of them, straight into tensors of PyTorch and JAX"
+description = "Reads and writes arrays of Zarr, and parts of them, with tensors of PyTorch and JAX"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE", "LICENSE-CRATES"]
@@ -14,7 +14,17 @@ dependencies = []
 
 [project.optional-dependencies]
 remote = ["fsspec[http]"]
-test = ["aiohttp", "fsspec", "numpy", "pytest", "torch", "zarr>=3.1"]
+test = [
+    "aiohttp",
+    "fsspec",
+    "numcodecs[pcodec,zfpy]",
+    "numpy",
+    "pytest",
+    "tensorstore",
+    "torch",
+    "xarray",
+    "zarr[cast-value-rs]>=3.5",
+]
 
 [tool.maturin]
 manifest-path = "module/Cargo.toml"

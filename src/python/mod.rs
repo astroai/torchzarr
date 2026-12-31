@@ -288,7 +288,7 @@ impl Dataset {
 
     /// Change some of the attributes, or add new ones.
     fn update_attributes(&self, py: Python<'_>, attributes: &Bound<'_, PyDict>) -> PyResult<()> {
-        let mut all = self.array.get().attributes.clone();
+        let mut all = Map::clone(&self.array.get().attributes);
         all.extend(map_of(attributes)?);
         self.change(py, |array| array.with_attributes(&all))
     }
@@ -565,8 +565,9 @@ impl Group {
     /// Args:
     ///     data: the values, or None for an array that has none yet. A dict with a tensor for each field makes records.
     ///     dtype: a name such as "float32", "datetime64[ns]", "str" or "bytes", or a type of PyTorch or NumPy.
-    ///     chunks: the shape of the parts that are compressed on their own, or a single number for all axes.
-    ///     shards: the shape of what one file has, if that is several chunks.
+    ///     chunks: the shape of the parts that are compressed on their own, or a single number for all axes. A list for an
+    ///         axis has the length of every chunk.
+    ///     shards: the shape of what one file has, if that is several chunks, or lists in the same way.
     ///     codecs: what happens to every chunk, one after the other: names such as "blosc", dicts as in the files, or codecs
     ///         of zarr-python and numcodecs. It is "zstd" if nobody says anything, and nothing for an empty list.
     ///     fill_value: the value of all chunks that nobody writes.
@@ -607,7 +608,7 @@ impl Group {
         object(py, &self.root, Node::Array(array.into()), self.place_of(name))
     }
 
-    /// Remove an array or a group from the disk, with everything in it.
+    /// Remove an array or a group, with everything in it.
     fn __delitem__(&self, py: Python<'_>, path: &str) -> PyResult<()> {
         self.root.check_writable()?;
         if !self.__contains__(py, path)? {

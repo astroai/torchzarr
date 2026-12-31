@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::iter;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use bolide_base::slow::{WINDOW, is_slow, may_be_very_slow, wait_for_all};
 use bolide_base::steady::steady_by;
@@ -219,6 +219,42 @@ impl Array {
             return files.take(read.window().div_ceil(sharing)).collect();
         }
         files.filter(|place| !self.is_here(place)).take(ahead::window(read.chunk_bytes()).div_ceil(sharing)).collect()
+    }
+
+    /// Unpack a chunk once for several boxes, each of which needs something of it. The step of every span is 1.
+    pub(crate) fn read_together(
+        &self,
+        place: &[usize],
+        boxes: &[(&[Span], &Mutex<&mut [u8]>)],
+        threads: usize,
+    ) -> Result<()> {
+        let axes = self.shape.len().min(1);
+        let (size, out_size, opened) = (self.stored, self.size()?, self.opened());
+        let read = Read { array: self, axes, rows: &[], section: &[], size, out_size, opened };
+        // The rows of the chunk that each box wants, and where they go.
+        let inside = boxes.iter().map(|(spans, _)| match axes {
+            0 => (0..1, Span::first(1)),
+            _ => spans[0].inside(place[0], self.chunks[0]),
+        });
+        let (ranges, rows): (Vec<_>, Vec<_>) =
+            inside.map(|(range, inner)| (range, [inner.start..inner.start + inner.count])).unzip();
+        let parts = boxes.iter().zip(&rows).map(|((spans, _), rows)| read.part(place.to_vec(), &spans[axes..], rows));
+        let parts: Vec<_> = parts.collect();
+        let all = part::union(&parts);
+        let done = Room::with(1, |rooms| {
+            let values = read.read_part(&all.part(&parts[0]), None, &mut rooms[0], threads)?;
+            for (((_, out), range), part) in boxes.iter().zip(ranges).zip(&parts) {
+                let row_bytes = part.section.iter().map(|span| span.count).product::<usize>() * out_size;
+                let same = matches!(values, Values::Same { .. }).then(|| part.same(&self.fill));
+                let source =
+                    Source { part, values: same.as_ref().unwrap_or(&values), chunk: rooms[0].unpacked.bytes() };
+                let mut out = out.lock().unwrap_or_else(PoisonError::into_inner);
+                let out = &mut out[range.start * row_bytes..range.end * row_bytes];
+                Target { rows: part.wanted.rows, outs: &mut [out], row_bytes }.copy(&[source], threads)?;
+            }
+            Ok(())
+        });
+        done.map_err(|error: bolide_base::Error| error.at(self.path().display()))
     }
 
     /// Whether these rows of the first `axes` axes are there, and a section of the others.
@@ -485,12 +521,7 @@ impl Read<'_> {
         let Task { place, range, rows, mut outs } = task;
         let section = self.section_of(&range);
         let mut wanted = rows.to_vec();
-        wanted.sort_unstable_by_key(|rows| rows.start);
-        wanted.dedup_by(|next, last| {
-            let is_near = next.start <= last.end;
-            last.end = if is_near { last.end.max(next.end) } else { last.end };
-            is_near
-        });
+        part::join(&mut wanted);
         let mut target = Target {
             rows: &rows,
             outs: &mut outs,
@@ -549,6 +580,7 @@ impl Read<'_> {
             section,
             chunk_bytes: self.chunk_bytes(),
             takes_all: out_bytes == row_bytes && matches!(&*runs, [run] if run.size == row_bytes),
+            bytes: rows.iter().map(Range::len).sum::<usize>() * runs.iter().map(|run| run.size).sum::<usize>(),
             wanted: Wanted { rows, row_bytes, part: first..last },
             runs,
         }

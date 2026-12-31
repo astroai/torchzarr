@@ -24,16 +24,22 @@ FILES = {
     "bzip2-1.0.6": ["LICENSE"],
     "Zlib": ["LICENSE"],
     "Unlicense OR MIT": ["LICENSE-MIT"],
+    "BSD-2-Clause OR Apache-2.0 OR MIT": ["LICENSE-MIT"],
 }
 # Two packages bring a library in C along, which has a licence of its own, and others have another name for the file.
 MORE = {
     "libdeflate-sys": ["LICENSE", "libdeflate/COPYING"],
+    "libm": ["LICENSE.txt"],
     "snap": ["COPYING"],
+    "twox-hash": ["LICENSE.txt"],
     "windows-link": ["license-mit"],
     "windows-sys": ["license-mit"],
     "zmij": ["LICENSE-MIT"],
     "zstd-sys": ["LICENSE", "LICENSE.BSD-3-Clause", "zstd/LICENSE"],
 }
+# These name the Apache licence and come without its text, which this package has, with no name of an owner in it.
+WITHOUT = {"better_io", "dtype_dispatch", "pco"}
+APACHE = "lzma-rust2"
 
 ABOUT = """\
 These packages of other people are compiled into the library of torchzarr's wheel. Rust's standard library is a part of
@@ -64,6 +70,7 @@ def packages() -> list[dict]:
 
 def notices() -> str:
     text, needed = ABOUT, packages()
+    apache = next(package["manifest_path"] for package in needed if package["name"] == APACHE)
     for package in needed:
         if not (package["source"] or "").startswith("registry+"):
             continue
@@ -71,7 +78,7 @@ def notices() -> str:
         files = MORE.get(name) or FILES.get(licence)
         if files is None:
             raise SystemExit(f"{name} has the licence {licence}. If the wheel can have it, add it to FILES.")
-        folder = Path(package["manifest_path"]).parent
+        folder = Path(apache if name in WITHOUT else package["manifest_path"]).parent
         text += f"\n{'=' * 78}\n{name} {package['version']} ({licence})\n{package['repository']}\n"
         for file in files:
             text += f"{'-' * 78}\n\n{(folder / file).read_text(encoding='utf-8').strip()}\n\n"

@@ -62,7 +62,7 @@ impl Node {
 #[derive(Clone, Debug)]
 pub struct Group {
     path: PathBuf,
-    attributes: Map,
+    attributes: Arc<Map>,
     version: u8,
     /// The store that has it, if it is not on a disk.
     pub(crate) far: Option<Arc<Files>>,
@@ -180,7 +180,7 @@ impl Group {
         };
         Ok(Some(Group {
             path: path.to_owned(),
-            attributes: map(attributes),
+            attributes: map(attributes).into(),
             version,
             far: far.cloned(),
             arrays: Arc::default(),

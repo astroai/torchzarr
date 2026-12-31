@@ -483,6 +483,9 @@ def test_values_of_chunks_that_nobody_wrote(tmp_path, version, dtype, fill, valu
         (3, {"chunk_grid": {"name": "other"}}, "the chunks lie in the grid"),
         (3, {"storage_transformers": [{"name": "other"}]}, "chunks are stored in a way of their own"),
         (3, {"chunk_key_encoding": {"name": "other"}}, "the files of chunks have other names"),
+        (3, {"chunk_key_encoding": None}, "the files of chunks have other names"),
+        (3, {"other": {"must_understand": True}}, 'has "other", which this version does not know'),
+        (3, {"other": 5}, 'has "other", which this version does not know'),
     ],
 )
 def test_descriptions_that_make_no_sense(tmp_path, version, changes, message):

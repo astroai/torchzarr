@@ -3,6 +3,7 @@
 import pickle
 import time
 
+import numcodecs
 import numpy as np
 import pytest
 import torch
@@ -104,6 +105,41 @@ def test_crops(tmp_path, codec, shards):
     for starts, size in [([[0, 1], [2]], (3,)), ([[0, 0, 0, 0]], (1,)), ([[0]], (1, 2))]:
         with pytest.raises(ValueError):
             array.crops(starts, size)
+
+
+@pytest.mark.parametrize("kept", [0, 1 << 28])
+@pytest.mark.parametrize("dtype", [">f4", "?", "<c16", "<f2", "<M8[s]"])
+@pytest.mark.parametrize("order", ["C", "F"])
+def test_crops_that_share_chunks(tmp_path, dtype, order, kept):
+    """Many boxes from a few chunks, some of which nobody has written."""
+    values = np.zeros((90, 80), dtype)
+    values[:50, :45] = rng.integers(0, 256, (50, 45)).astype(dtype)
+    filters = None if dtype == "?" else [numcodecs.Shuffle(values.itemsize)]
+    options = {"zarr_format": 2, "chunks": (25, 15), "filters": filters, "order": order, "fill_value": 0}
+    options |= {"config": {"write_empty_chunks": False}, "compressors": numcodecs.GZip(1)}
+    zarr.create_array(tmp_path / "a", data=values, **options)
+    assert len(list((tmp_path / "a").glob("*.*"))) < 20
+    array = torchzarr.open(tmp_path / "a", "numpy")
+    torchzarr.keep_unpacked(kept)
+    try:
+        for threads in (1, 4):
+            for size in [(9, 11), (30, 40), (1, 1), (90, 80)]:
+                starts = np.stack([rng.integers(0, n - m + 1, 100) for n, m in zip(values.shape, size)], 1)
+                wanted = np.stack([values[y : y + size[0], x : x + size[1]] for y, x in starts])
+                found = array.crops(starts, size, threads=threads)
+                np.testing.assert_array_equal(found, wanted.astype(found.dtype))
+    finally:
+        torchzarr.keep_unpacked(1 << 28)
+
+
+def test_crops_from_a_damaged_chunk(tmp_path):
+    zarr.create_array(tmp_path / "a", data=np.arange(100), chunks=10, compressors=CODECS["zstd"])
+    (tmp_path / "a/c/3").write_bytes(b"nothing")
+    array = torchzarr.open(tmp_path / "a")
+    assert array.crops([1, 2, 41, 42], (5,)).shape == (4, 5)
+    for starts in [[31, 32, 33], [1, 2, 28, 29, 41], [31]]:
+        with pytest.raises(OSError, match="a"):
+            array.crops(starts, (5,), threads=3)
 
 
 def test_several_arrays(store):

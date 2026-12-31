@@ -1,4 +1,5 @@
-//! Any description and any chunks are an array, or an error. A part of an array has the same numbers as the whole one.
+//! Any description and any chunks are an array, or an error. A part of an array has the same numbers as the whole one, and
+//! they can be written again.
 //!
 //!     python fuzz/seeds.py fuzz/corpus/store
 //!     cargo +nightly fuzz run store -- -max_len=20000 -rss_limit_mb=4000
@@ -13,7 +14,7 @@ use bolide_base::Result;
 use bolide_base::array::Shared;
 use bolide_far::{Answer, Part, Store, Wanted};
 use libfuzzer_sys::fuzz_target;
-use torchzarr::{Array, Kind, Node, Span};
+use torchzarr::{Along, Array, Node, Span};
 
 /// No array is read that is larger, and none with larger chunks. A few bytes can say that there are many.
 const MOST: usize = 1 << 20;
@@ -64,18 +65,32 @@ impl Store for Files {
     fn size(&self) -> Result<u64> {
         Err(bolide_base::Error::Unsupported("this is a folder".into()))
     }
+
+    /// Nobody reads what this array has written.
+    fn put(&self, files: Vec<(String, Vec<u8>)>) -> Result<Vec<Box<dyn Answer>>> {
+        Ok(files.into_iter().map(|_| Box::new(Here(None)) as Box<dyn Answer>).collect())
+    }
+
+    fn delete(&self, _paths: &[String]) -> Result<()> {
+        Ok(())
+    }
 }
 
 fn look(array: &Array, seed: u64) -> Result<()> {
     let count = |shape: &[usize]| shape.iter().try_fold(1usize, |all, &n| all.checked_mul(n)).unwrap_or(usize::MAX);
-    let _ = (array.fill(), array.shards());
-    let Kind::Number(dtype) = array.kind else {
+    let _ = (array.fill(), array.shards(), array.lengths(1000));
+    let everywhere: Vec<_> = array.shape.iter().map(|&length| Along::all(length)).collect();
+    let Some(size) = array.form.size() else {
         if count(&array.shape) <= 4096 && count(array.chunks()) <= MOST {
-            array.texts()?;
+            let places: Vec<_> = (0..array.len() as u64).collect();
+            let values = array.any_length(&places, 1)?;
+            let _ = array.write_any_length(&everywhere, &values, 1);
         }
         return Ok(());
     };
-    let size = dtype.size();
+    for field in &*array.form.fields {
+        let _ = array.field(&field.name);
+    }
     if array.is_empty() || count(&array.shape) > MOST / size || count(array.chunks()) > MOST {
         return Ok(());
     }
@@ -115,6 +130,8 @@ fn look(array: &Array, seed: u64) -> Result<()> {
         of(&axes.map(|(&start, &count)| Span { start, count, step: 1 }).collect::<Vec<_>>())
     });
     assert!(boxes == wanted.collect::<Vec<u8>>());
+    // What nobody can write is an error.
+    let _ = array.write(&everywhere, &all, 1);
     Ok(())
 }
 

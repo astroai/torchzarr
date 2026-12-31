@@ -1,8 +1,8 @@
 # torchzarr
 
-Arrays of [Zarr](https://zarr.dev), version 2 and 3, straight into tensors of PyTorch and JAX: climate and weather
-data, satellite images, microscopy, or anything else in chunks, on a disk or on a server. torchzarr is written in Rust, and
-needs neither zarr-python nor NumPy. It does not write.
+Arrays of [Zarr](https://zarr.dev), version 2 and 3, straight into tensors of PyTorch and JAX, and back into files: climate
+and weather data, satellite images, microscopy, or anything else in chunks, on a disk or on a server. torchzarr is written
+in Rust, and needs neither zarr-python nor NumPy.
 
 ```python
 import torchzarr
@@ -20,9 +20,16 @@ temperature.crops([[7, 90, 20], [3, 0, 512]], (128, 128))  # (2, 128, 128)
 
 # The same times of several arrays, as a dict. A server is asked for all of them at once.
 store.read(["t2m", "u10"], [7, 3, 40])
+
+# Write
+results = torchzarr.create("results.zarr")
+frost = results.create_array("frost", temperature[:8] < 0, chunks=(1, 721, 1440), codecs="blosc")
+frost[3, :100] = False
+frost.append(temperature[8:10] < 0)
+frost.shape  # (10, 721, 1440)
 ```
 
-[The guide](docs/guide.md) has training, servers, missing values, times, and JAX.
+[The guide](docs/guide.md) has training, writing, servers, zip files, missing values, times, records, and JAX.
 
 ## Speed
 
@@ -41,16 +48,19 @@ milliseconds, from `python bench/run.py STORE`.
 zarr-python has no function for crops, so it reads one after the other. From a server, most of the time is the way there
 and back. What makes a difference there is that `read` and `crops` ask for everything at once.
 
-## What it reads
+## What it reads and writes
 
-- Zarr 2 and 3, a group or a single array, with consolidated metadata or without, and shards
-- Blosc (LZ4, LZ4HC, Zstandard, zlib, BloscLZ), Zstandard, gzip, zlib, bzip2 and LZ4, with shuffled bytes, checksums
-  (CRC32C), other orders of the axes (`F`, `transpose`), and both orders of bytes
-- Booleans, whole numbers, floats with 16, 32 and 64 bits, complex numbers, times and durations (as int64), and texts (as
-  lists)
+- Zarr 2 and 3, a group or a single array, with consolidated metadata or without, shards, also in each other, and chunks of
+  different sizes (`rectilinear`)
+- Blosc (LZ4, LZ4HC, Zstandard, zlib, BloscLZ), Zstandard, gzip, zlib, bzip2, LZ4, LZMA and pcodec, also one after the other
+- The filters `delta`, `fixedscaleoffset`, `quantize`, `bitround`, `packbits`, `astype`, `shuffle`, `scale_offset` and
+  `cast_value`, the checksums CRC32C, CRC32, Adler-32, Fletcher-32 and lookup3, other orders of the axes (`F`, `transpose`),
+  and both orders of bytes
+- Booleans, whole numbers, floats with 16, 32 and 64 bits and bfloat16, complex numbers, times and durations (as int64),
+  texts and bytes (as lists), raw bytes, and records (as a dict with a tensor for each field)
 
-It does not read records, bfloat16, chunks of different sizes, other filters such as `delta` or `fixedscaleoffset`, arrays
-that are packed twice, and Icechunk. It says so in an error.
+It only reads zip files, zfp, and whole numbers with 2 or 4 bits. It does neither with Icechunk and the small floats of 8
+bits and fewer. It says so in an error.
 
 ## What you can rely on
 
@@ -59,8 +69,12 @@ that are packed twice, and Icechunk. It says so in an error.
   servers.
 - A damaged file gives an error, or the numbers that are in it. A chunk without a file has the fill value, as Zarr wants
   it.
-- If another program writes to a store on a disk, no chunk is a mix of two versions. Different chunks of one read can be.
-- What is open on a server must not change there. Nobody could notice.
+- If another program writes to a store on a disk, no chunk is a mix of two versions. On macOS and Windows, that needs a
+  program that puts a new file in the place of the old one, as zarr-python does. Different chunks of one read can be from
+  different versions.
+- A write replaces every file as a whole, so nobody sees half of one, also if the program ends in between. Several threads
+  and processes can write to the same chunk on a disk, or append to the same array, and nothing gets lost.
+- On a server, the last one who writes a file wins, and nobody notices if others change what is open here.
 - Stores and arrays can go to other processes, so that they work in a `DataLoader` with workers.
 
 ## Install

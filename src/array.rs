@@ -26,6 +26,20 @@ use crate::uneven::Uneven;
 /// Neither more bytes nor more pieces of text than these are the names of something.
 pub const LONGEST_TEXT: usize = 1 << 26;
 const MOST_TEXTS: usize = 1 << 23;
+/// All that version 3 of Zarr has in the description of an array.
+const KEYS: [&str; 11] = [
+    "zarr_format",
+    "node_type",
+    "shape",
+    "data_type",
+    "chunk_grid",
+    "chunk_key_encoding",
+    "fill_value",
+    "codecs",
+    "attributes",
+    "dimension_names",
+    "storage_transformers",
+];
 
 #[derive(Clone, Debug)]
 pub struct Array {
@@ -35,7 +49,8 @@ pub struct Array {
     pub form: Form,
     /// The names of the axes, if the file has them.
     pub dimensions: Vec<String>,
-    pub attributes: Map,
+    /// Shared, because some are longer than what a small read takes, and arrays are copied often.
+    pub attributes: Arc<Map>,
     /// The shape of every chunk. Those at the ends of the axes reach over them. If they are not all the same, this is the
     /// longest one along each axis.
     pub(crate) chunks: Vec<usize>,
@@ -87,7 +102,7 @@ impl Array {
             path: path.to_owned(),
             shape,
             dimensions: dimensions.map(|names| texts(names)).unwrap_or_default(),
-            attributes,
+            attributes: attributes.into(),
             chunks: lengths(about.get("chunks"))?,
             uneven: None,
             first: Vec::new(),
@@ -111,6 +126,13 @@ impl Array {
     }
 
     pub(crate) fn version_3(path: &Path, about: &Value) -> Result<Array> {
+        // Anything else can change what the numbers are, unless it says that nobody has to understand it.
+        let is_strange = |(key, value): &(&String, &Value)| {
+            !KEYS.contains(&key.as_str()) && value.get("must_understand") != Some(&Value::Bool(false))
+        };
+        if let Some((key, _)) = about.as_object().into_iter().flatten().find(is_strange) {
+            return Err(unsupported!("the description has {key:?}, which this version does not know"));
+        }
         let has_transformers = |list: &Vec<Value>| !list.is_empty();
         if about.get("storage_transformers").and_then(Value::as_array).is_some_and(has_transformers) {
             return Err(unsupported!("chunks are stored in a way of their own"));
@@ -147,8 +169,8 @@ impl Array {
         let keys = about.get("chunk_key_encoding");
         let separator = keys.and_then(|keys| keys.pointer("/configuration/separator")?.as_str());
         let (prefix, separator) = match (keys.and_then(|keys| keys.get("name")?.as_str()), separator) {
-            (Some("default") | None, Some("/") | None) => ("c/", '/'),
-            (Some("default") | None, Some(".")) => ("c.", '.'),
+            (Some("default"), Some("/") | None) => ("c/", '/'),
+            (Some("default"), Some(".")) => ("c.", '.'),
             (Some("v2"), Some("/")) => ("", '/'),
             (Some("v2"), Some(".") | None) => ("", '.'),
             _ => return Err(unsupported!("the files of chunks have other names")),
@@ -158,7 +180,7 @@ impl Array {
             path: path.to_owned(),
             shape,
             dimensions: names.map(|names| texts(names)).unwrap_or_default(),
-            attributes: about.get("attributes").and_then(Value::as_object).cloned().unwrap_or_default(),
+            attributes: about.get("attributes").and_then(Value::as_object).cloned().unwrap_or_default().into(),
             chunks,
             uneven,
             first: Vec::new(),
@@ -245,7 +267,7 @@ impl Array {
             shape,
             form: self.form.clone(),
             dimensions: Vec::new(),
-            attributes: Map::new(),
+            attributes: Arc::default(),
             chunks: if self.shards.is_some() { self.chunks.clone() } else { files.to_vec() },
             uneven: None,
             first: Vec::new(),

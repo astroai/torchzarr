@@ -1,15 +1,19 @@
 //! Many boxes of the same size, such as random crops for a training, and parts of several arrays at once.
 
+use std::collections::BTreeMap;
+use std::sync::{Mutex, PoisonError};
+
 use bolide_base::{Result, pool, slow};
 use bolide_far::Asked;
 
+use crate::codec::Codec;
 use crate::error::argument;
 use crate::read::chunks_of;
 use crate::uneven::Requests;
 use crate::{Array, Span, ahead};
 
 /// The chunks that a box needs, where it is, and the memory for it.
-type Job<'a> = (Vec<Vec<usize>>, &'a Vec<Span>, &'a mut [u8]);
+type Job<'a> = (Vec<Vec<usize>>, &'a [Span], &'a mut [u8]);
 
 impl Array {
     /// Read boxes of the shape `size`, one after the other into `out`. Each begins at one of these places.
@@ -32,33 +36,15 @@ impl Array {
             let all = boxes.iter().zip(out.chunks_mut(bytes)).collect();
             return slow::run_each(all, threads.min(pool::available()).max(1), |(spans, out)| self.read(spans, out, 1));
         }
-        // Boxes from the same chunks follow each other, so that what is unpacked for one can serve the next.
+        // Boxes from the same chunks follow each other, so that a server is asked once for them.
         let mut jobs: Vec<_> = boxes
             .iter()
             .zip(out.chunks_mut(bytes))
-            .map(|(spans, out)| (chunks_of(spans, self.chunks()), spans, out))
+            .map(|(spans, out)| (chunks_of(spans, self.chunks()), &**spans, out))
             .collect();
         jobs.sort_by(|a, b| a.0.cmp(&b.0));
         let threads = threads.min(pool::available()).max(1);
-        let read = |jobs: Vec<Job>| {
-            if jobs.len() < threads {
-                return jobs.into_iter().try_for_each(|(_, spans, out)| self.read(spans, out, threads));
-            }
-            // But no thread gets so many that the others have nothing to do.
-            let most = jobs.len().div_ceil(threads);
-            let mut groups: Vec<Vec<Job>> = Vec::new();
-            for job in jobs {
-                match groups.last_mut() {
-                    Some(group) if group.len() < most && group[0].0 == job.0 => group.push(job),
-                    _ => groups.push(vec![job]),
-                }
-            }
-            // For as long as a disk or a network lets them wait, more threads help.
-            slow::run_each(groups, threads, |group| {
-                group.into_iter().try_for_each(|(_, spans, out)| self.read(spans, out, 1))
-            })
-        };
-        let Some(far) = &self.far else { return read(jobs) };
+        let Some(far) = &self.far else { return self.read_jobs(jobs, threads) };
         // A server gets the questions of many boxes at once. The answers stay for as long as these boxes need them.
         let window = ahead::window(self.stored * self.chunk_len());
         let mut jobs = jobs.into_iter().peekable();
@@ -72,7 +58,44 @@ impl Array {
             places.dedup();
             places.retain(|place| !self.is_here(place));
             let _answers = self.ask_for(far, &places, &self.opened())?;
-            read(some)?;
+            self.read_jobs(some, threads)?;
+        }
+        Ok(())
+    }
+
+    /// Read some boxes, and unpack no chunk twice for them.
+    fn read_jobs(&self, jobs: Vec<Job>, threads: usize) -> Result<()> {
+        // Without a codec, nothing has to be unpacked, and a read finds the values of each box in the file.
+        let is_plain = self.codecs.codec == Codec::Nothing && self.codecs.part_bytes().is_some();
+        let mut wanted = BTreeMap::<usize, usize>::new();
+        for place in jobs.iter().flat_map(|job| &job.0) {
+            *wanted.entry(self.number(place)).or_default() += 1;
+        }
+        let is_alone = |job: &Job| is_plain || job.0.iter().all(|place| wanted[&self.number(place)] == 1);
+        let (alone, others): (Vec<_>, Vec<_>) = jobs.into_iter().partition(is_alone);
+        if alone.len() < threads {
+            alone.into_iter().try_for_each(|(_, spans, out)| self.read(spans, out, threads))?;
+        } else {
+            // For as long as a disk or a network lets them wait, more threads help.
+            slow::run_each(alone, threads, |(_, spans, out)| self.read(spans, out, 1))?;
+        }
+        // The boxes that need each chunk. Threads with different chunks can have values for the same box.
+        let mut chunks = BTreeMap::<Vec<usize>, Vec<_>>::new();
+        let others: Vec<_> = others.into_iter().map(|(places, spans, out)| (places, spans, Mutex::new(out))).collect();
+        for (places, spans, out) in &others {
+            places.iter().for_each(|place| chunks.entry(place.clone()).or_default().push((*spans, out)));
+        }
+        if chunks.len() < threads && self.codecs.part_bytes().is_some() {
+            chunks.into_iter().try_for_each(|(place, boxes)| self.read_together(&place, &boxes, threads))?;
+        } else {
+            slow::run_each(chunks.into_iter().collect(), threads, |(place, boxes)| {
+                self.read_together(&place, &boxes, 1)
+            })?;
+        }
+        for (_, _, out) in others {
+            let out = out.into_inner().unwrap_or_else(PoisonError::into_inner);
+            self.form.swap(out);
+            self.form.tidy(out);
         }
         Ok(())
     }

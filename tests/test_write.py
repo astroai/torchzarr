@@ -621,6 +621,7 @@ def write_too_much(path):
 
 def test_a_disk_without_room(tmp_path):
     """What was there stays."""
+    pytest.importorskip("resource")  # Windows has no limit for the size of files
     values = torch.rand(1000)
     array = torchzarr.create_array(tmp_path / "a", values, chunks=500)
     process = multiprocessing.get_context("spawn").Process(target=write_too_much, args=(tmp_path / "a",))
