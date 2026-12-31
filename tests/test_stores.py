@@ -40,7 +40,7 @@ STORES = {
     "wrapper": lambda path: WrapperStore(LocalStore(path)),
     "logging": lambda path: LoggingStore(MemoryStore(), log_level="ERROR"),
     "local": lambda path: LocalStore(path),
-    "fsspec": lambda path: FsspecStore.from_url(f"memory:/{path}"),
+    "fsspec": lambda path: FsspecStore.from_url(f"memory://{path.name}"),
     "session": lambda path: session(path)[1].store,
 }
 

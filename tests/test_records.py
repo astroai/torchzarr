@@ -239,8 +239,9 @@ def test_writing_small_numbers(tmp_path, version, name):
         everything = np.concatenate([values, values[:2]])
         np.testing.assert_array_equal(torchzarr.open(tmp_path / "a")[:], everything)
         if is_signed:
-            theirs = {"driver": "zarr3" if version == 3 else "zarr", "kvstore": f"file://{tmp_path / 'a'}/"}
-            theirs = tensorstore.open(theirs).result()
+            driver = "zarr3" if version == 3 else "zarr"
+            store = {"driver": driver, "kvstore": {"driver": "file", "path": str(tmp_path / "a")}}
+            theirs = tensorstore.open(store).result()
             assert theirs.dtype.name == name
             np.testing.assert_array_equal(theirs.read().result().astype("i1"), everything)
         with pytest.raises(ValueError, match=f"{end} is no {name}"):
