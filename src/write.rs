@@ -233,6 +233,9 @@ impl Array {
         if shape.len() != self.shape.len() || wanted != Some(found) {
             return Err(argument!("{found} bytes or texts are no values for {shape:?} places of {:?}", self.shape));
         }
+        if let Values::Bytes(bytes) = &values {
+            self.form.check(bytes)?;
+        }
         let threads = if bytes < FOR_THREADS { 1 } else { threads.min(pool::available()).max(1) };
         if let Some(uneven) = &self.uneven {
             return uneven.write(self, places, &values, threads);
@@ -278,9 +281,6 @@ impl Write<'_> {
         let array = self.array;
         if array.stored != array.form.size().unwrap_or(1) {
             return Err(unsupported!("a field of records is written together with the others"));
-        }
-        if array.form.bits.is_some() {
-            return Err(unsupported!("this version does not write integers with less than a byte"));
         }
         array.codecs.check_writable()?;
         // The slabs that belong to the same file.
@@ -485,7 +485,7 @@ impl Write<'_> {
             }
         };
         let size = array.stored;
-        let direct = piece.direct(&self.shape, &array.chunks).filter(|_| !array.form.has_swapped());
+        let direct = piece.direct(&self.shape, &array.chunks).filter(|_| !array.form.is_other_in_files());
         if let Some(from) = direct {
             let chunk = &bytes[from * size..][..count * size];
             return if is_same(chunk, &self.fill) { Ok(false) } else { self.encode(chunk, press, out) };
@@ -522,7 +522,7 @@ impl Write<'_> {
         });
         let has_values = !is_same(chunk, &self.fill);
         if has_values {
-            array.form.swap(chunk);
+            array.form.pack(chunk);
             self.encode(chunk, press, out)?;
         }
         press.values = room;
@@ -537,7 +537,7 @@ impl Write<'_> {
         if size != values.len() {
             return Err(damaged!("a chunk has {size} bytes, and should have {}", values.len()));
         }
-        array.form.swap(values);
+        array.form.unpack(values);
         Ok(())
     }
 

@@ -367,8 +367,8 @@ impl Form {
             });
             return fields.collect();
         }
-        if self.bits.is_some() {
-            return Err(argument!("this version does not write integers with less than a byte"));
+        if let Some(name) = self.small_name() {
+            return Ok(name.into());
         }
         let order = match self.is_swapped != cfg!(target_endian = "big") {
             _ if self.kind.unit() == 1 => '|',
@@ -402,8 +402,8 @@ impl Form {
 
     /// The type in a description of version 3.
     pub fn name_3(&self) -> Result<Value> {
-        if self.bits.is_some() {
-            return Err(argument!("this version does not write integers with less than a byte"));
+        if let Some(name) = self.small_name() {
+            return Ok(name.into());
         }
         if let Some(time) = &self.time {
             let (name, unit) = time.split_once('[').unwrap_or((time, "generic]"));

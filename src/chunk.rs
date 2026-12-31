@@ -230,10 +230,12 @@ impl Sharding {
         let packed = pool::map_each(self.blocks(whole, false)?.collect(), threads, |block| {
             let mut values = vec![0; self.chunk.iter().product::<usize>() * size];
             scatter(bytes, 0, &block, Encoding::Plain { size, swapped: None }, &mut values)?;
+            // Small integers can come with the bytes of a file.
+            self.form.tidy(&mut values);
             if values.chunks(size).all(|value| value == self.fill) {
                 return Ok(None);
             }
-            self.form.swap(&mut values);
+            self.form.pack(&mut values);
             let mut packed = Buffer::default();
             let size = Press::with(|press| self.codecs.encode(press, &values, &self.chunk, &mut packed))?;
             packed.sized(size)?;

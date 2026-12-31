@@ -76,6 +76,27 @@ def test_zip(tmp_path):
     np.testing.assert_array_equal(torchzarr.open(StorePath(store, "deep/down/y"))[:], values["deep/down/y"])
 
 
+@pytest.mark.filterwarnings("ignore:Duplicate name")
+def test_writing_zip(tmp_path):
+    """Python makes the file. It can have a chunk twice, and then the last one counts."""
+    with ZipStore(tmp_path / "a.zip", mode="w") as store:
+        group = torchzarr.create(store, attributes={"a": 1})
+        group.create_array("deep/x", np.arange(40).reshape(8, 5), chunks=(3, 2))
+        array = torchzarr.open(StorePath(store, "deep/x"), mode="r+")
+        array[2:4] = -1
+        array.append(np.ones((2, 5), int))
+    expected = np.concatenate([np.arange(40).reshape(8, 5), np.ones((2, 5), int)])
+    expected[2:4] = -1
+    with ZipStore(tmp_path / "a.zip", mode="r") as store:
+        theirs = zarr.open_group(store, mode="r")
+        assert dict(theirs.attrs) == {"a": 1}
+        np.testing.assert_array_equal(theirs["deep/x"][:], expected)
+    np.testing.assert_array_equal(torchzarr.open(tmp_path / "a.zip")["deep/x"][:], expected)
+    with ZipStore(tmp_path / "a.zip", mode="a") as store:
+        torchzarr.open(store, mode="r+").create_array("y", np.arange(3))
+    assert torchzarr.open(tmp_path / "a.zip")["y"][:].tolist() == [0, 1, 2]
+
+
 @pytest.mark.parametrize("name", STORES)
 def test_writing(tmp_path, name):
     store = STORES[name](tmp_path)

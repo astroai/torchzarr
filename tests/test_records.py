@@ -217,3 +217,34 @@ def test_records_that_make_no_sense(tmp_path, dtype, words):
     write_2(tmp_path / "b/a", nested, np.zeros(4, "i4"), (4,))
     with pytest.raises(NotImplementedError, match="in each other"):
         torchzarr.open(tmp_path / "b/a")
+
+
+@pytest.mark.parametrize("version", [2, 3])
+@pytest.mark.parametrize("name", ["int4", "int2", "uint4", "uint2"])
+def test_writing_small_numbers(tmp_path, version, name):
+    bits, is_signed = int(name[-1]), name.startswith("i")
+    least, end = (-(2 ** (bits - 1)), 2 ** (bits - 1)) if is_signed else (0, 2**bits)
+    values = np.random.default_rng(3).integers(least, end, (7, 9)).astype("i1" if is_signed else "u1")
+    nested = {"chunk_shape": [1, 3], "codecs": [{"name": "bytes"}], "index_codecs": [{"name": "bytes"}]}
+    nested["index_codecs"][0]["configuration"] = {"endian": "little"}
+    nested = [{"name": "sharding_indexed", "configuration": nested}]
+    for codecs in [None, "zstd", nested][:version]:
+        options = {"fill_value": least} | ({"shards": (4, 6)} if version == 3 else {})
+        array = torchzarr.create_array(
+            tmp_path / "a", values, dtype=name, chunks=(2, 3), codecs=codecs, version=version, overwrite=True, **options
+        )
+        # Such a value is in the middle of a chunk with others.
+        array[3, 4] = values[3, 4] = least
+        array.append(values[:2])
+        everything = np.concatenate([values, values[:2]])
+        np.testing.assert_array_equal(torchzarr.open(tmp_path / "a")[:], everything)
+        if is_signed:
+            theirs = {"driver": "zarr3" if version == 3 else "zarr", "kvstore": f"file://{tmp_path / 'a'}/"}
+            theirs = tensorstore.open(theirs).result()
+            assert theirs.dtype.name == name
+            np.testing.assert_array_equal(theirs.read().result().astype("i1"), everything)
+        with pytest.raises(ValueError, match=f"{end} is no {name}"):
+            array[0, 0] = end
+    # As others write them, the bits that a number does not have are 0.
+    torchzarr.create_array(tmp_path / "b", np.array([end - 1, least], values.dtype), dtype=name, codecs=[])
+    assert (tmp_path / "b/c/0").read_bytes() == bytes([end - 1, least % 2**bits])
