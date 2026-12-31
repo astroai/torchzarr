@@ -1,6 +1,6 @@
 //! Many boxes of the same size, such as random crops for a training, and parts of several arrays at once.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, PoisonError};
 
 use bolide_base::{Result, pool, slow};
@@ -49,14 +49,15 @@ impl Array {
         let window = ahead::window(self.stored * self.chunk_len());
         let mut jobs = jobs.into_iter().peekable();
         while jobs.peek().is_some() {
-            let (mut some, mut places) = (Vec::new(), Vec::new());
-            while let Some(job) = jobs.next_if(|_| places.len() < window) {
+            let (mut some, mut places) = (Vec::new(), BTreeSet::new());
+            // Many boxes can need the same few chunks, and these are only unpacked once if the boxes stay together.
+            while let Some(job) =
+                jobs.next_if(|job| places.len() < window || job.0.iter().all(|at| places.contains(at)))
+            {
                 places.extend(job.0.iter().cloned());
                 some.push(job);
             }
-            places.sort_unstable();
-            places.dedup();
-            places.retain(|place| !self.is_here(place));
+            let places: Vec<_> = places.into_iter().filter(|place| !self.is_here(place)).collect();
             // Tables may not stay in memory, and nothing else says which shards are not there.
             let _tables = self.ask_tables(far, &places);
             let _answers = self.ask_for(far, &places, &self.opened())?;

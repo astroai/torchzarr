@@ -29,7 +29,7 @@ frost.append(temperature[8:10] < 0)
 frost.shape  # (10, 721, 1440)
 ```
 
-[The guide](docs/guide.md) has training, writing, servers, zip files, missing values, times, records, and JAX.
+[The guide](docs/guide.md) has training, writing, servers, zip files, Icechunk, missing values, times, records, and JAX.
 
 ## Speed
 
@@ -63,11 +63,13 @@ and back. What makes a difference there is that `read` and `crops` ask for every
 - The filters `delta`, `fixedscaleoffset`, `quantize`, `bitround`, `packbits`, `astype`, `shuffle`, `scale_offset` and
   `cast_value`, the checksums CRC32C, CRC32, Adler-32, Fletcher-32 and lookup3, other orders of the axes (`F`, `transpose`),
   and both orders of bytes
-- Booleans, whole numbers, floats with 16, 32 and 64 bits and bfloat16, complex numbers, times and durations (as int64),
-  texts and bytes (as lists), raw bytes, and records (as a dict with a tensor for each field)
+- Stores of [Icechunk](https://icechunk.io), any version of them, also with chunks in other files. A write goes through a
+  session of its library.
+- Booleans, whole numbers with 2, 4 and 8 to 64 bits, floats with 16, 32 and 64 bits and bfloat16, complex numbers, times
+  and durations (as int64), texts and bytes (as lists), raw bytes, and records (as a dict with a tensor for each field)
 
-It only reads zip files, zfp, and whole numbers with 2 or 4 bits. It does neither with Icechunk and the small floats of 8
-bits and fewer. It says so in an error.
+It only reads zfp. A zip file is written through zarr-python. Floats of 8 bits and fewer, and chunks that are messages of
+GRIB, are an error that says so.
 
 ## What you can rely on
 
@@ -100,5 +102,6 @@ adds the classes to another extension module. The memory of the tensors, files, 
 
     pip install maturin && maturin develop --release && pytest -n 4
     cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo fmt --check && ruff check . && ruff format --check .
-    python fuzz/seeds.py fuzz/corpus/store && cargo +nightly fuzz run store -- -max_len=20000 -rss_limit_mb=4000
+    python fuzz/seeds.py fuzz/corpus/store fuzz/corpus/ice
+    cargo +nightly fuzz run store -- -max_len=20000 -rss_limit_mb=4000    # and ice
     python module/licences.py    # writes LICENSE-CRATES, after Cargo.lock has changed

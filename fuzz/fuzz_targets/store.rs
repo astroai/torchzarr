@@ -1,7 +1,7 @@
 //! Any description and any chunks are an array, or an error. A part of an array has the same numbers as the whole one, and
 //! they can be written again.
 //!
-//!     python fuzz/seeds.py fuzz/corpus/store
+//!     python fuzz/seeds.py fuzz/corpus/store fuzz/corpus/ice
 //!     cargo +nightly fuzz run store -- -max_len=20000 -rss_limit_mb=4000
 //!
 //! The bytes are files, each behind its size in two bytes: `zarr.json`, `.zarray`, `.zattrs`, and then chunks.

@@ -195,7 +195,9 @@ def open(
     snapshot: str | None = None,
     elsewhere: Any = None,
 ) -> Any:
-    """A `Group`, or a `Dataset` if there is an array. With the mode "r+", it can also be changed, but not in a zip file.
+    """A `Group`, or a `Dataset` if there is an array. With the mode "r+", it can also be changed.
+
+    Zip files and stores of Icechunk only change through zarr-python and the library icechunk, as the guide says.
 
     A store of Icechunk has several versions. This opens the newest one of the branch "main", or the one with one of these
     names. Its chunks can be in files that are not in the store, and nobody reads those unless `elsewhere` says that it may:
