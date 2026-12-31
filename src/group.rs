@@ -7,16 +7,14 @@ use std::sync::Arc;
 
 use bolide_base::lock::Lock;
 use bolide_base::slow::{Timed, is_slow};
-use bolide_base::steady::steady;
 use bolide_base::{Error, File, Result, Source, Version};
 use bolide_far::{Asked, Store};
-use bolide_gather::Disk;
 use serde_json::Value;
 use serde_json::value::RawValue;
 
 use crate::error::{damaged, unsupported};
 use crate::far::Files;
-use crate::{Array, Map};
+use crate::{Array, Map, Zip, disk};
 
 /// The largest file with a description. Real ones have some kilobytes.
 pub const LONGEST: u64 = 1 << 26;
@@ -29,8 +27,10 @@ pub enum Node {
 }
 
 impl Node {
+    /// Open a folder, or a zip file with one.
     pub fn open(path: impl Into<PathBuf>) -> Result<Node> {
-        Node::expect(&path.into(), None)
+        let path = path.into();
+        Node::expect(&path, in_zip(&path)?.as_ref())
     }
 
     /// Open something that is not on a disk of this machine.
@@ -39,7 +39,7 @@ impl Node {
         Node::expect(far.name(), Some(&far))
     }
 
-    fn find(path: &Path, far: Option<&Arc<Files>>) -> Result<Option<Node>> {
+    pub(crate) fn find(path: &Path, far: Option<&Arc<Files>>) -> Result<Option<Node>> {
         match Group::find(path, far)? {
             Some(group) => Ok(Some(Node::Group(group))),
             None => Ok(find_array(path, far, &mut Seen::default())?.map(Node::of)),
@@ -60,9 +60,10 @@ impl Node {
 #[derive(Clone, Debug)]
 pub struct Group {
     path: PathBuf,
-    attributes: Map,
+    attributes: Arc<Map>,
+    version: u8,
     /// The store that has it, if it is not on a disk.
-    far: Option<Arc<Files>>,
+    pub(crate) far: Option<Arc<Files>>,
     /// The arrays that somebody has opened, in this group and in those that come from it.
     arrays: Arc<Arrays>,
 }
@@ -74,6 +75,8 @@ struct Arrays(Lock<HashMap<PathBuf, Known>>);
 
 struct Known {
     array: Array,
+    /// That of the files on a server, if it is there.
+    version: Option<Version>,
     /// The files that describe it, if they are on a disk.
     files: Vec<Described>,
 }
@@ -93,27 +96,27 @@ impl std::fmt::Debug for Arrays {
 
 impl Arrays {
     /// The array at a path, if somebody has opened it and its description is still the same.
-    fn get(&self, path: &Path) -> Option<Array> {
+    fn get(&self, path: &Path, far: Option<&Arc<Files>>) -> Option<Array> {
         let (array, files) = {
             let known = self.0.lock();
-            let known = known.get(path)?;
+            // On a server, only what this process has changed is another one.
+            let known = known.get(path).filter(|known| known.version == far.map(|far| far.version()))?;
             (known.array.clone(), known.files.clone())
         };
-        // What is open on a server does not change, and has no files here.
         let is_same = files.iter().all(|(name, version)| *version == Version::at(&path.join(name)).ok());
         is_same.then_some(array)
     }
 
     /// Open an array, if there is one.
     fn open(&self, path: &Path, far: Option<&Arc<Files>>) -> Result<Option<Array>> {
-        let mut seen = Seen::default();
+        let (mut seen, version) = (Seen::default(), far.map(|far| far.version()));
         let array = find_array(path, far, &mut seen)?;
         if let (Some(array), false) = (&array, seen.is_young) {
             let mut known = self.0.lock();
             if known.len() >= MOST_OPEN {
                 known.clear();
             }
-            known.insert(path.to_owned(), Known { array: array.clone(), files: seen.files });
+            known.insert(path.to_owned(), Known { array: array.clone(), version, files: seen.files });
         }
         Ok(array)
     }
@@ -121,15 +124,17 @@ impl Arrays {
 
 /// The files that somebody has read to know what an array is.
 #[derive(Default)]
-struct Seen {
+pub struct Seen {
     files: Vec<Described>,
     /// Whether one is so young that another change of it could go unnoticed.
     is_young: bool,
 }
 
 impl Group {
+    /// Open a folder, or a zip file with one.
     pub fn open(path: impl Into<PathBuf>) -> Result<Group> {
-        Group::expect(&path.into(), None)
+        let path = path.into();
+        Group::expect(&path, in_zip(&path)?.as_ref())
     }
 
     /// Open a group that is not on a disk of this machine.
@@ -144,7 +149,7 @@ impl Group {
         Group::find(far.name(), Some(&far))
     }
 
-    fn expect(path: &Path, far: Option<&Arc<Files>>) -> Result<Group> {
+    pub(crate) fn expect(path: &Path, far: Option<&Arc<Files>>) -> Result<Group> {
         let group = Group::find(path, far)?;
         group.ok_or_else(|| Error::Missing(format!("{}: this is no group of Zarr", path.display())))
     }
@@ -152,6 +157,7 @@ impl Group {
     /// The group at a path, if there is one.
     fn find(path: &Path, far: Option<&Arc<Files>>) -> Result<Option<Group>> {
         let read = |name| read(&path.join(name), far);
+        let mut version = 3;
         let attributes = match read("zarr.json")? {
             Some(bytes) => {
                 // The description can hold those of everything in the group once more. They are not even looked at.
@@ -164,12 +170,16 @@ impl Group {
                 }
                 field("attributes").transpose().map_err(explain)?
             }
-            None if is_there(&path.join(".zgroup"), far)? => json(&path.join(".zattrs"), far)?,
+            None if is_there(&path.join(".zgroup"), far)? => {
+                version = 2;
+                json(&path.join(".zattrs"), far)?
+            }
             None => return Ok(None),
         };
         Ok(Some(Group {
             path: path.to_owned(),
-            attributes: map(attributes),
+            attributes: map(attributes).into(),
+            version,
             far: far.cloned(),
             arrays: Arc::default(),
         }))
@@ -186,6 +196,11 @@ impl Group {
 
     pub fn attributes(&self) -> &Map {
         &self.attributes
+    }
+
+    /// The version of Zarr.
+    pub fn version(&self) -> u8 {
+        self.version
     }
 
     /// Whether a server has it, and not a disk.
@@ -239,7 +254,7 @@ impl Group {
     /// this way stays open, because in Python, many ask for it by its name for each batch.
     pub fn find_node(&self, name: &str) -> Result<Option<Node>> {
         let (path, far) = (self.inside(name)?, self.far.as_ref());
-        if let Some(array) = self.arrays.get(&path) {
+        if let Some(array) = self.arrays.get(&path, far) {
             return Ok(Some(Node::of(array)));
         }
         match Group::find(&path, far)? {
@@ -286,7 +301,7 @@ impl Group {
     }
 
     /// The path of something in this group. A name in a file could lead out of it.
-    fn inside(&self, name: &str) -> Result<PathBuf> {
+    pub(crate) fn inside(&self, name: &str) -> Result<PathBuf> {
         let is_inside = Path::new(name).components().all(|part| matches!(part, Component::Normal(_)));
         if name.is_empty() || !is_inside {
             return Err(damaged!("{}: {name:?} is not in this group", self.path.display()));
@@ -295,14 +310,19 @@ impl Group {
     }
 }
 
+/// What is in the zip file at this path, if that is a file.
+fn in_zip(path: &Path) -> Result<Option<Arc<Files>>> {
+    path.is_file().then(|| Files::open(Arc::new(Zip::open(path)?), path)).transpose()
+}
+
 /// The array at a path, if there is one, and which files say so.
-fn find_array(path: &Path, far: Option<&Arc<Files>>, seen: &mut Seen) -> Result<Option<Array>> {
+pub fn find_array(path: &Path, far: Option<&Arc<Files>>, seen: &mut Seen) -> Result<Option<Array>> {
     let mut json = |name| {
         let path = path.join(name);
         if far.is_some() {
             return json(&path, far);
         }
-        let (bytes, file) = read_here(&path)?.unzip();
+        let (bytes, file) = disk::read(&path, LONGEST)?.unzip();
         seen.is_young |= file.as_ref().is_some_and(|file| !file.is_settled());
         seen.files.push((name, file.map(|file| file.opened())));
         bytes.map(|bytes| parse(&path, &bytes)).transpose()
@@ -329,7 +349,7 @@ fn check_version(path: &Path, version: Option<&Value>) -> Result<()> {
 }
 
 /// A description, if there is such a file.
-fn json(path: &Path, far: Option<&Arc<Files>>) -> Result<Option<Value>> {
+pub fn json(path: &Path, far: Option<&Arc<Files>>) -> Result<Option<Value>> {
     read(path, far)?.map(|bytes| parse(path, &bytes)).transpose()
 }
 
@@ -347,29 +367,8 @@ fn is_there(path: &Path, far: Option<&Arc<Files>>) -> Result<bool> {
 fn read(path: &Path, far: Option<&Arc<Files>>) -> Result<Option<Vec<u8>>> {
     match far {
         Some(far) => far.description(path),
-        None => Ok(read_here(path)?.map(|(bytes, _)| bytes)),
+        None => Ok(disk::read(path, LONGEST)?.map(|(bytes, _)| bytes)),
     }
-}
-
-/// The bytes of a file on a disk, if there is one, and the file that had them.
-fn read_here(path: &Path) -> Result<Option<(Vec<u8>, Arc<File>)>> {
-    let mut opened = None;
-    let bytes = steady(|| {
-        let file = match Disk::open(path) {
-            Ok(file) => file,
-            Err(Error::Missing(_)) => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        if file.size() > LONGEST {
-            return Err(damaged!("{}: this file is too long", path.display()));
-        }
-        let bytes = file.read_range(0..file.size());
-        // It may be longer by now.
-        file.file().check()?;
-        opened = Some(file.file().clone());
-        bytes.map(Some)
-    })?;
-    Ok(bytes.zip(opened))
 }
 
 fn map(value: Option<Value>) -> Map {

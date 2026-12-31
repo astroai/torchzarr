@@ -19,15 +19,8 @@ jobs:
       run:
         shell: bash
     timeout-minutes: 60
-    env:
-      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
     steps:
       - uses: actions/checkout@v5
-      # Cargo gets bolide's crates from their repository, which is private. The token stays in a file
-      # of this job's machine.
-      - run: git config --global url."https://x-access-token:${TOKEN}@github.com/astroai/bolide".insteadOf https://github.com/astroai/bolide
-        env:
-          TOKEN: ${{ secrets.BOLIDE_TOKEN || github.token }}
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
@@ -36,6 +29,8 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo clippy --all-targets --features python -- -D warnings
       - run: cargo test --workspace --release
+      # Cargo.toml promises this version to other crates.
+      - run: rustup toolchain install 1.89 --profile minimal && cargo +1.89 check --all-targets --features python
       - run: pip install ruff torch jax pytest-xdist '.[test]'
       - run: ruff format --check && ruff check
       - run: python module/licences.py --check

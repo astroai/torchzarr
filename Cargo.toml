@@ -3,17 +3,17 @@ members = ["module"]
 
 # The same commit for all of them, and for whatever else is compiled into the same module.
 [workspace.dependencies]
-bolide-base = { git = "https://github.com/astroai/bolide", rev = "8983c4bdd4722bb80947142a97f5ceb53e170dd0" }
-bolide-codecs = { git = "https://github.com/astroai/bolide", rev = "8983c4bdd4722bb80947142a97f5ceb53e170dd0" }
-bolide-far = { git = "https://github.com/astroai/bolide", rev = "8983c4bdd4722bb80947142a97f5ceb53e170dd0" }
-bolide-gather = { git = "https://github.com/astroai/bolide", rev = "8983c4bdd4722bb80947142a97f5ceb53e170dd0" }
+bolide-base = { git = "https://github.com/astroai/bolide", rev = "0f38c1bb744b532e16ed5fddc1d3b21f0da20462" }
+bolide-codecs = { git = "https://github.com/astroai/bolide", rev = "0f38c1bb744b532e16ed5fddc1d3b21f0da20462" }
+bolide-far = { git = "https://github.com/astroai/bolide", rev = "0f38c1bb744b532e16ed5fddc1d3b21f0da20462" }
+bolide-gather = { git = "https://github.com/astroai/bolide", rev = "0f38c1bb744b532e16ed5fddc1d3b21f0da20462" }
 
 [package]
 name = "torchzarr"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Reads arrays of Zarr, version 2 and 3, and parts of them, straight into the memory of tensors"
+description = "Reads and writes arrays of Zarr, version 2 and 3, and parts of them, with the memory of tensors"
 license = "MIT"
 include = ["/src", "/README.md", "/LICENSE"]
 
@@ -26,7 +26,11 @@ bolide-base = { workspace = true }
 bolide-codecs = { workspace = true }
 bolide-far = { workspace = true }
 bolide-gather = { workspace = true }
-crc32c = "0.6.9"
+half = { version = "2.7", features = ["num-traits"] }
+# Without the part that is not safe Rust.
+lzma-rust2 = { version = "0.27", default-features = false, features = ["encoder", "std", "xz"] }
+num-traits = "0.2"
+pco = "1.1"
 pyo3 = { version = "0.30.1", features = ["abi3-py311"], optional = true }
 serde = { version = "1", features = ["derive"] }
 # Without `float_roundtrip`, some numbers are off by their last bit.

@@ -15,8 +15,11 @@ t2m.chunks, t2m.shards, t2m.fill_value, t2m.attributes
 alone = torchzarr.open("weather.zarr/t2m")  # an array on its own
 ```
 
-`torchzarr.open` takes a path, an address, a mapping of fsspec, a `UPath`, and the stores of zarr-python that are on a disk
-or stand on fsspec.
+`torchzarr.open` takes a path, an address, a mapping of fsspec, a `UPath`, and the stores of zarr-python that are on a disk,
+in a zip file or stand on fsspec.
+
+If the chunks do not all have the same size, `chunks` has a tuple for each axis with the length of every chunk, as in Dask.
+If they are in shards, `shards` has that.
 
 ## Index
 
@@ -89,6 +92,61 @@ batch = torch.empty(4, *t2m.shape[1:])
 t2m.read(slice(0, 4), out=batch)
 ```
 
+## Write
+
+`torchzarr.create` makes a new group, and `create_array` an array in it, from a tensor or from a shape and a type:
+
+```python
+results = torchzarr.create("results.zarr", attributes={"model": "small"})
+warm = results.create_array("warm", t2m[:4] > 0, chunks=(1, 40, 50), dimensions=["time", "lat", "lon"])
+warm[0, 5:10] = False  # any index that reads can write as well
+warm[1:3] = torch.rand(2, 40, 50) > 0.5
+warm.update_attributes({"about": "where it is warm"})
+
+loss = results.create_array("runs/first/loss", shape=0, dtype="float32", chunks=1000)
+loss.append(torch.rand(10))
+loss.append(torch.rand(10))
+loss.shape  # (20,)
+
+results = torchzarr.open("results.zarr", mode="r+")  # without a mode, nothing can be changed
+del results["warm"]
+```
+
+- `chunks` are at most 4 MiB if you say nothing. `shards` puts several chunks into each file, which is good for servers and
+  for disks with many users.
+- Every file is written as a whole. To change a part of a chunk, or of a shard, all of it is read, unpacked and packed again.
+  So it is quickest to write whole chunks, and to append as many rows as a chunk has.
+- Threads and processes can write to the same array on a disk at the same time, also to the same chunk. Those who append
+  wait for each other. An array that is open somewhere else has its old shape until it is opened again.
+- Chunks with nothing but the `fill_value` have no file.
+- `resize` gives an array another shape. What is outside of that is gone.
+- `results.consolidate()` writes all descriptions into one file, which makes it quicker to open a store on a server. After
+  other changes of arrays, attributes or names, it has to be done again, as with zarr-python.
+
+`codecs` says what happens to a chunk, one after the other. That is Zstandard if you say nothing, and nothing for an empty
+list. Each is a name, a dict as in the files, or an object of zarr-python or numcodecs:
+
+```python
+some = t2m[:4]
+results.create_array("quick", some, codecs="blosc")
+bits = {"name": "bitround", "configuration": {"keepbits": 10}}  # 3 decimal digits stay
+results.create_array("rounded", some, codecs=[bits, "zstd"])
+steps = {"name": "fixedscaleoffset", "configuration": {"offset": -10, "scale": 100, "dtype": "f4", "astype": "i2"}}
+results.create_array("integers", some, codecs=[steps, "delta", "shuffle", "gzip"])
+```
+
+These filters lose digits on purpose, and nothing that reads the array can tell how many. In files of version 3, all but
+those of Zarr itself have names such as `numcodecs.bitround`, which zarr-python knows.
+
+Lists for the axes in `chunks`, or in `shards`, make files of different sizes. zarr-python 3.5 reads them only after
+`zarr.config.set({"array.rectilinear_chunks": True})`:
+
+```python
+days = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+year = results.create_array("year", shape=(365, 40, 50), dtype="float32", chunks=[days, 40, 50])
+year[31:59] = 1.5  # one file, for February
+```
+
 ## Missing values, scales and times
 
 The numbers are those in the file. Nothing is applied, but the attributes say what they mean. Most stores of xarray follow
@@ -113,6 +171,21 @@ time = store["time"]
 time.dtype, time.time_type, time.attributes.get("units")
 ```
 
+## Records, text and bytes
+
+Every field of an array of records is an array of its own. A read of all of them gives a dict, and a dict makes records:
+
+```python
+stars = {"ra": torch.rand(100, dtype=torch.float64), "flux": torch.rand(100)}
+catalogue = results.create_array("stars", stars)
+catalogue.fields  # ['ra', 'flux']
+catalogue["flux"][10:20]  # a tensor
+catalogue[10:20]["ra"]
+```
+
+Text and bytes of any length come as lists of Python, and `store.create_array("names", ["Vega", "Deneb"])` writes them. Raw
+bytes have one more axis, with a byte each, which `value_shape` says.
+
 ## Servers
 
 ```py
@@ -134,8 +207,26 @@ store["analysed_sst"][1000, 9000:10000, 18000:19000]
 - In shards, only the wanted chunks travel, after the table that says where they are. The tables stay in memory.
 - A chunk stays in memory as it has come if less than half of it was needed.
 - An answer that fails is asked for up to four times. After that, it is an error.
+- `create` and `mode="r+"` work there as well, if fsspec can write and delete files. Nobody can keep others away from a file
+  on a server, so only one may append, or change the same chunk, at the same time.
 - `keys()`, `arrays` and `groups` need consolidated metadata, or a server that lists its files. Without both they are an
   error, and what has a known name can still be opened by it.
+
+## Zip files
+
+`torchzarr.open("weather.zarr.zip")` reads a store in a zip file without unpacking it, also on a server, and from bytes or an
+open file. This is quickest if the zip file itself packs nothing, because the chunks are packed already:
+
+```python
+import pathlib
+import zipfile
+
+with zipfile.ZipFile("weather.zarr.zip", "w", zipfile.ZIP_STORED) as packed:
+    for path in sorted(pathlib.Path("weather.zarr").rglob("*")):
+        if path.is_file():
+            packed.write(path, path.relative_to("weather.zarr"))
+torchzarr.open("weather.zarr.zip")["t2m"].shape  # (24, 40, 50)
+```
 
 ## JAX and NumPy
 
@@ -144,6 +235,8 @@ store = torchzarr.open("weather.zarr", "numpy")  # or "jax"
 store["t2m"][0]
 store["t2m"].read(0, library="torch")
 ```
+
+`device=` works for JAX too, with a name such as `"gpu"` or `"cuda:1"`, a device of JAX, or a sharding.
 
 JAX has no numbers with 64 bits unless `jax_enable_x64` is on. Without it, such an array is an error, and never becomes one
 of 32 bits.

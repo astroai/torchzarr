@@ -205,6 +205,8 @@ pub struct Part<'a> {
     /// The bytes of the whole chunk.
     pub chunk_bytes: usize,
     pub wanted: Wanted<'a>,
+    /// How many bytes that are, without those between them.
+    pub bytes: usize,
     pub runs: Vec<Run>,
     /// Whether the rows of the result are the rows of the chunk as they are.
     pub takes_all: bool,
@@ -262,6 +264,48 @@ impl Source<'_> {
     }
 }
 
+/// What several parts of the same chunk want together.
+pub struct Union {
+    rows: Vec<Range<usize>>,
+    /// Of each row, nothing in front of these bytes or behind them.
+    part: Range<usize>,
+    bytes: usize,
+}
+
+/// Look for that. The parts are not empty.
+pub fn union(parts: &[Part]) -> Union {
+    let first = parts.iter().map(|part| part.wanted.part.start).min().unwrap_or(0);
+    let last = parts.iter().map(|part| part.wanted.part.end).max().unwrap_or(0);
+    let mut rows: Vec<_> = parts.iter().flat_map(|part| part.wanted.rows).cloned().collect();
+    join(&mut rows);
+    Union { rows, part: first..last, bytes: parts.iter().map(|part| part.bytes).sum() }
+}
+
+/// Put ranges in order, and make one of those that overlap or follow each other.
+pub fn join(rows: &mut Vec<Range<usize>>) {
+    rows.sort_unstable_by_key(|rows| rows.start);
+    rows.dedup_by(|next, last| {
+        let is_near = next.start <= last.end;
+        last.end = if is_near { last.end.max(next.end) } else { last.end };
+        is_near
+    });
+}
+
+impl Union {
+    /// A part that wants all of this from the chunk of `one`.
+    pub fn part<'a>(&'a self, one: &Part<'a>) -> Part<'a> {
+        let Range { start, end } = self.part;
+        Part {
+            place: one.place.clone(),
+            wanted: Wanted { rows: &self.rows, row_bytes: one.wanted.row_bytes, part: start..end },
+            runs: vec![Run { from: start, to: 0, size: end - start }],
+            takes_all: false,
+            bytes: self.bytes,
+            ..*one
+        }
+    }
+}
+
 impl Part<'_> {
     /// What is here already.
     pub fn find(&self, version: impl FnOnce() -> Option<Version>) -> Found {
@@ -310,9 +354,7 @@ impl Part<'_> {
 
     /// Whether less than half of so many bytes is wanted.
     pub fn is_small(&self, bytes: usize) -> bool {
-        let rows: usize = self.wanted.rows.iter().map(|rows| rows.len()).sum();
-        let wanted = rows * self.runs.iter().map(|run| run.size).sum::<usize>();
-        2 * wanted < bytes
+        2 * self.bytes < bytes
     }
 
     /// Unpack the blocks that are wanted and not `found`.

@@ -5,21 +5,22 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::iter;
 use std::ops::Range;
-use std::sync::Arc;
+use std::slice;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use bolide_base::slow::{WINDOW, is_slow, may_be_very_slow, wait_for_all};
 use bolide_base::steady::steady_by;
-use bolide_base::{DType, Element, Result, Version, pool};
+use bolide_base::{Element, Result, Version, pool};
 use bolide_far::Asked;
 use bolide_gather::{Block, Encoding, Gather, Goal, Origin, each_part, meanwhile, past_the_cache};
 
 use crate::ahead::{self, Ahead};
-use crate::chunk::{Chunk, FAR, Opened};
+use crate::chunk::{Chunk, Opened};
 use crate::codec::{Codec, Desk, Layout, MOST_KEPT, PART, Room, fetch};
 use crate::error::{argument, damaged, unsupported};
 use crate::kept::Found;
 use crate::part::{self, Cursor, Part, Run, Source, Target, Values, Wanted};
-use crate::{Array, Kind};
+use crate::{Array, ask_all};
 
 /// With more tasks than this for each thread, it is worth to find out first how slow the files are, and it does not matter
 /// that some threads get one more.
@@ -57,7 +58,11 @@ impl Span {
 
     /// The places of this span that lie in a chunk: which of them these are, and where they are in the chunk.
     fn inside(&self, chunk: usize, length: usize) -> (Range<usize>, Span) {
-        let (begin, end) = (chunk * length, (chunk + 1) * length);
+        self.within(chunk * length..(chunk + 1) * length)
+    }
+
+    /// The same for any part of the axis.
+    pub(crate) fn within(&self, Range { start: begin, end }: Range<usize>) -> (Range<usize>, Span) {
         let before = |place: usize| place.saturating_sub(self.start).div_ceil(self.step).min(self.count);
         let range = before(begin)..before(end);
         let inner = Span {
@@ -151,7 +156,17 @@ impl Array {
     /// counted as if those first axes were one: with 10 times and 45 baselines, row 50 is time 1 and baseline 5.
     pub fn read_rows(&self, axes: usize, rows: &[u64], section: &[Span], out: &mut [u8], threads: usize) -> Result<()> {
         let mut read = self.read_of(axes, rows, section)?;
-        read.all(out, threads).map_err(|error| error.at(self.path().display()))
+        let wanted = rows.len() * section.iter().map(|span| span.count).product::<usize>() * read.out_size;
+        if out.len() != wanted {
+            return Err(argument!("{}: {wanted} bytes do not fit into {}", self.path().display(), out.len()));
+        }
+        let threads = threads.min(pool::available()).max(1);
+        let done = match &self.uneven {
+            _ if out.is_empty() => Ok(()),
+            Some(uneven) => uneven.read(self, axes, rows, section, out, threads),
+            None => read.all(out, threads),
+        };
+        done.map_err(|error| error.at(self.path().display()))
     }
 }
 
@@ -159,12 +174,17 @@ impl Array {
     /// Ask for the first chunks, which are all of a small array: the server, or the system if reads are slow at the moment.
     /// What comes from a server is only there for as long as somebody has the answer.
     pub fn ask(&self) -> Vec<Asked> {
+        if let Some(uneven) = &self.uneven {
+            return uneven.first(self).iter().flat_map(|part| part.ask()).collect();
+        }
         // Nobody knows how long text is, but chunks of it are short.
-        let bytes = self.size().map_or(0, |size| size * self.chunks.iter().product::<usize>());
-        let (places, opened) = (self.places().take(ahead::window(bytes)), Opened::default());
+        let bytes = self.size().map_or(0, |_| self.stored * self.chunk_len());
+        let (places, opened) = (self.places().take(ahead::window(bytes)), self.opened());
         if let Some(far) = &self.far {
-            let asked = self.ask_for(far, &places.collect::<Vec<_>>(), &opened);
-            return asked.unwrap_or_default().into_iter().flatten().collect();
+            let places: Vec<_> = places.collect();
+            let mut asked = self.ask_tables(far, &places);
+            asked.extend(self.ask_for(far, &places, &opened).unwrap_or_default().into_iter().flatten());
+            return asked;
         }
         if is_slow() {
             for chunk in places.map_while(|place| self.chunk(&place, &opened).ok()).flatten() {
@@ -176,19 +196,15 @@ impl Array {
 
     /// Ask in the same way for the chunks that [`Array::read_rows`] needs for the same, but for no more than makes sense.
     pub fn ask_rows(&self, axes: usize, rows: &[u64], section: &[Span]) -> Vec<Asked> {
-        match &self.far {
-            Some(far) => {
-                let places = self.places_ahead(axes, rows, section, 1);
-                let asked = self.ask_for(far, &places, &Opened::default());
-                asked.unwrap_or_default().into_iter().flatten().collect()
-            }
-            None if is_slow() => {
-                let Ok(read) = self.read_of(axes, rows, section) else { return Vec::new() };
-                read.ask(&self.places_ahead(axes, rows, section, 1));
-                Vec::new()
-            }
-            None => Vec::new(),
+        if self.far.is_some() || self.uneven.is_some() {
+            return ask_all(&[(self, axes, rows, section)]);
         }
+        if is_slow()
+            && let Ok(read) = self.read_of(axes, rows, section)
+        {
+            read.ask(&self.places_ahead(axes, rows, section, 1));
+        }
+        Vec::new()
     }
 
     /// The first chunks that a read of rows needs and that are not here, if it shares its memory with so many others.
@@ -203,13 +219,56 @@ impl Array {
         files.filter(|place| !self.is_here(place)).take(ahead::window(read.chunk_bytes()).div_ceil(sharing)).collect()
     }
 
-    fn read_of<'a>(&'a self, axes: usize, rows: &'a [u64], section: &'a [Span]) -> Result<Read<'a>> {
+    /// Unpack a chunk once for several boxes, each of which needs something of it. The step of every span is 1.
+    pub(crate) fn read_together(
+        &self,
+        place: &[usize],
+        boxes: &[(&[Span], &Mutex<&mut [u8]>)],
+        threads: usize,
+    ) -> Result<()> {
+        let axes = self.shape.len().min(1);
+        let (size, out_size, opened) = (self.stored, self.size()?, self.opened());
+        let read = Read { array: self, axes, rows: &[], section: &[], size, out_size, opened };
+        // The rows of the chunk that each box wants, and where they go.
+        let inside = boxes.iter().map(|(spans, _)| match axes {
+            0 => (0..1, Span::first(1)),
+            _ => spans[0].inside(place[0], self.chunks[0]),
+        });
+        let (ranges, rows): (Vec<_>, Vec<_>) =
+            inside.map(|(range, inner)| (range, inner.start..inner.start + inner.count)).unzip();
+        let parts = boxes.iter().zip(&rows);
+        let parts = parts.map(|((spans, _), rows)| read.part(place.to_vec(), &spans[axes..], slice::from_ref(rows)));
+        let parts: Vec<_> = parts.collect();
+        let all = part::union(&parts);
+        let done = Room::with(1, |rooms| {
+            let values = read.read_part(&all.part(&parts[0]), None, &mut rooms[0], threads)?;
+            for (((_, out), range), part) in boxes.iter().zip(ranges).zip(&parts) {
+                let row_bytes = part.section.iter().map(|span| span.count).product::<usize>() * out_size;
+                let same = matches!(values, Values::Same { .. }).then(|| part.same(&self.fill));
+                let source =
+                    Source { part, values: same.as_ref().unwrap_or(&values), chunk: rooms[0].unpacked.bytes() };
+                let mut out = out.lock().unwrap_or_else(PoisonError::into_inner);
+                let out = &mut out[range.start * row_bytes..range.end * row_bytes];
+                Target { rows: part.wanted.rows, outs: &mut [out], row_bytes }.copy(&[source], threads)?;
+            }
+            Ok(())
+        });
+        done.map_err(|error: bolide_base::Error| error.at(self.path().display()))
+    }
+
+    /// Whether these rows of the first `axes` axes are there, and a section of the others.
+    pub(crate) fn check_rows(&self, axes: usize, rows: &[u64], section: &[Span]) -> Result<()> {
         self.check(axes, section)?;
         let count = self.shape[..axes].iter().product::<usize>() as u64;
         if let Some(row) = rows.iter().find(|&&row| row >= count) {
             return Err(argument!("{}: there is no row {row}, because there are {count}", self.path().display()));
         }
-        Ok(Read { array: self, axes, rows, section, size: self.size()?, opened: Opened::default() })
+        Ok(())
+    }
+
+    fn read_of<'a>(&'a self, axes: usize, rows: &'a [u64], section: &'a [Span]) -> Result<Read<'a>> {
+        self.check_rows(axes, rows, section)?;
+        Ok(Read { array: self, axes, rows, section, size: self.stored, out_size: self.size()?, opened: self.opened() })
     }
 }
 
@@ -219,21 +278,15 @@ struct Read<'a> {
     axes: usize,
     rows: &'a [u64],
     section: &'a [Span],
-    /// Bytes of a value.
+    /// Bytes of a value in a chunk, and in the result.
     size: usize,
+    out_size: usize,
     opened: Opened,
 }
 
 impl Read<'_> {
     fn all(&mut self, out: &mut [u8], threads: usize) -> Result<()> {
-        let row_bytes = self.size * self.section.iter().map(|span| span.count).product::<usize>();
-        if out.len() != self.rows.len() * row_bytes {
-            return Err(argument!("{} bytes do not fit into {}", self.rows.len() * row_bytes, out.len()));
-        }
-        if out.is_empty() {
-            return Ok(());
-        }
-        let threads = threads.min(pool::available()).max(1);
+        let row_bytes = self.out_size * self.section.iter().map(|span| span.count).product::<usize>();
         let (tasks, way) = self.tasks(out, row_bytes, threads);
         if let Some(far) = &self.array.far {
             let places = tasks.iter().flat_map(|task| self.chunks(&task.place, &self.section_of(&task.range)));
@@ -282,7 +335,7 @@ impl Read<'_> {
     }
 
     fn chunk_bytes(&self) -> usize {
-        self.array.chunks.iter().product::<usize>() * self.size
+        self.array.chunk_len() * self.size
     }
 
     /// Nobody asks for more chunks than this before the first of them is read.
@@ -467,16 +520,11 @@ impl Read<'_> {
         let Task { place, range, rows, mut outs } = task;
         let section = self.section_of(&range);
         let mut wanted = rows.to_vec();
-        wanted.sort_unstable_by_key(|rows| rows.start);
-        wanted.dedup_by(|next, last| {
-            let is_near = next.start <= last.end;
-            last.end = if is_near { last.end.max(next.end) } else { last.end };
-            is_near
-        });
+        part::join(&mut wanted);
         let mut target = Target {
             rows: &rows,
             outs: &mut outs,
-            row_bytes: section.iter().map(|span| span.count).product::<usize>() * self.size,
+            row_bytes: section.iter().map(|span| span.count).product::<usize>() * self.out_size,
         };
         let part = |trailing: &[usize]| self.part([&*place, trailing].concat(), &section, &wanted);
         let places = chunks_of(&section, &array.chunks[self.axes..]);
@@ -510,14 +558,9 @@ impl Read<'_> {
             }
             Ok(())
         })?;
-        let unit = array.kind.unit();
-        if array.codecs.is_swapped && unit > 1 {
-            outs.iter_mut().for_each(|out| swap(out, unit));
-        }
-        // Tensors of booleans hold nothing but 0 and 1.
-        if array.kind == Kind::Number(DType::Bool) {
-            let values = outs.iter_mut().flat_map(|out| out.iter_mut());
-            values.for_each(|value| *value = u8::from(*value != 0));
+        for out in &mut outs {
+            array.form.swap(out);
+            array.form.tidy(out);
         }
         Ok(())
     }
@@ -528,7 +571,7 @@ impl Read<'_> {
         let first = runs.first().map_or(0, |run| run.from);
         let last = runs.last().map_or(0, |run| run.from + run.size);
         let row_bytes = self.array.chunks[self.axes..].iter().product::<usize>() * self.size;
-        let out_bytes = section.iter().map(|span| span.count).product::<usize>() * self.size;
+        let out_bytes = section.iter().map(|span| span.count).product::<usize>() * self.out_size;
         Part {
             kept: &self.array.kept,
             number: self.array.number(&place),
@@ -536,6 +579,7 @@ impl Read<'_> {
             section,
             chunk_bytes: self.chunk_bytes(),
             takes_all: out_bytes == row_bytes && matches!(&*runs, [run] if run.size == row_bytes),
+            bytes: rows.iter().map(Range::len).sum::<usize>() * runs.iter().map(|run| run.size).sum::<usize>(),
             wanted: Wanted { rows, row_bytes, part: first..last },
             runs,
         }
@@ -547,7 +591,7 @@ impl Read<'_> {
         let (array, place) = (self.array, &*part.place);
         // What somebody has unpacked before may still be here.
         let mut found = part.find(|| match array.far {
-            Some(_) => Some(FAR),
+            Some(_) => Some(self.opened.version),
             None => Version::at(&array.path_of(place)).ok(),
         });
         if found.is_all() {
@@ -575,9 +619,10 @@ impl Read<'_> {
             let values = self.unpack(&chunk, part, found, target.as_deref_mut(), room, threads);
             chunk.check()?;
             let values = values?;
+            let version = chunk.version();
             if let Some(bytes) = chunk.piece().filter(|_| part.is_small(part.chunk_bytes)) {
-                let is_one_block = array.codecs.codec != Codec::Blosc;
-                array.kept.keep_packed(part.number, bytes, is_one_block);
+                let is_one_block = !matches!(array.codecs.codec, Codec::Blosc(..));
+                array.kept.keep_packed(part.number, (version, bytes), is_one_block);
             }
             Ok(values)
         };
@@ -600,7 +645,8 @@ impl Read<'_> {
         let codecs = &self.array.codecs;
         // If it is wanted as a whole, that is read first. For a small chunk without compression, that is quicker than to look
         // for the values of every row.
-        let is_quicker = part.chunk_bytes <= SMALL && !part.takes_all && !part.is_small(part.chunk_bytes);
+        let is_field = self.size != self.out_size;
+        let is_quicker = part.chunk_bytes <= SMALL && !part.takes_all && !part.is_small(part.chunk_bytes) || is_field;
         let is_whole = codecs.wants_whole(chunk) || codecs.codec == Codec::Nothing && (is_quicker || target.is_none());
         let mut packed = Some(packed);
         // What has come from a server is in memory already.
@@ -623,10 +669,7 @@ impl Read<'_> {
             }
             (_, target) => {
                 let bytes = bytes.map_or_else(load, Ok)?;
-                let unpack = |out: &mut [u8]| {
-                    let shape = (&*self.array.chunks, self.size);
-                    Desk::with(|desk| codecs.decode(desk, bytes, shape, out))
-                };
+                let unpack = |out: &mut [u8]| Desk::with(|desk| codecs.decode(desk, bytes, &self.array.chunks, out));
                 part.read_whole(chunk, unpack, (target, unpacked))
             }
         }
@@ -686,9 +729,9 @@ impl Read<'_> {
     /// chunk.
     fn runs(&self, section: &[Span], place: &[usize]) -> Vec<Run> {
         let chunks = &self.array.chunks[self.axes..];
-        let mut runs = vec![Run { from: 0, to: 0, size: self.size }];
+        let mut runs = vec![Run { from: self.array.start, to: 0, size: self.out_size }];
         // Bytes from one place of an axis to the next, in the chunk and in the result.
-        let (mut near, mut far) = (self.size, self.size);
+        let (mut near, mut far) = (self.size, self.out_size);
         for axis in (0..section.len()).rev() {
             let (range, inner) = section[axis].inside(place[axis], chunks[axis]);
             let is_run = |run: &Run| run.size == near && near == far;
@@ -726,15 +769,6 @@ pub fn chunks_of(section: &[Span], chunks: &[usize]) -> Vec<Vec<usize>> {
         places = places.iter().flat_map(longer).collect();
     }
     places
-}
-
-fn swap(bytes: &mut [u8], unit: usize) {
-    match unit {
-        2 => bytes.as_chunks_mut::<2>().0.iter_mut().for_each(|value| value.reverse()),
-        4 => bytes.as_chunks_mut::<4>().0.iter_mut().for_each(|value| value.reverse()),
-        8 => bytes.as_chunks_mut::<8>().0.iter_mut().for_each(|value| value.reverse()),
-        _ => {}
-    }
 }
 
 #[cfg(test)]
