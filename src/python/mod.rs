@@ -727,13 +727,10 @@ fn open<'py>(
         _ => return Err(PyValueError::new_err(format!("the mode is \"r\" or \"r+\", and not {mode:?}"))),
     };
     let given = given(source)?;
-    if is_writable && matches!(given, Given::Store(..)) {
-        return Err(Error::Unsupported("this version does not write to servers".into()).into());
-    }
     let node = away(source.py(), || match given {
         Given::Path(path) => Node::open(path),
         Given::Store(store, name) => Node::open_from(store, name),
-        Given::Bytes(_) => Err(Error::Argument("a store of Zarr is a path, an address or a mapping, not bytes".into())),
+        Given::Bytes(_) => Err(no_store()),
     })?;
     let root = Arc::new(Root { source: source.clone().unbind(), goal, is_writable });
     object(source.py(), &root, node, String::new())
@@ -745,15 +742,11 @@ fn given(source: &Bound<'_, PyAny>) -> PyResult<Given> {
     if is_local { Given::of(&source.getattr("root")?) } else { Given::of(source) }
 }
 
-/// The path of something new, which has to be on a disk.
-fn path_of(source: &Bound<'_, PyAny>) -> PyResult<PathBuf> {
-    match given(source)? {
-        Given::Path(path) => Ok(path),
-        _ => Err(Error::Unsupported("this version makes new arrays and groups on a disk, and nowhere else".into()))?,
-    }
+fn no_store() -> Error {
+    Error::Argument("a store of Zarr is a path, an address or a mapping, not bytes".into())
 }
 
-/// Make a new `Group` on a disk, for new arrays and other groups. With `overwrite`, a group or an array of Zarr that is
+/// Make a new `Group`, for new arrays and other groups. With `overwrite`, a group or an array of Zarr that is
 /// there is removed first. `library` and `device` are for what somebody reads from it.
 #[pyfunction]
 #[pyo3(signature = (path, library=Library::PyTorch, device=None, *, attributes=None, version=3, overwrite=false))]
@@ -765,14 +758,18 @@ fn create<'py>(
     version: u8,
     overwrite: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let (py, goal, place) = (path.py(), Goal::new(library, device)?, path_of(path)?);
+    let (py, goal, place) = (path.py(), Goal::new(library, device)?, given(path)?);
     let attributes = attributes.map_or_else(|| Ok(Map::new()), map_of)?;
-    let group = away(py, || crate::Group::create(&place, version, &attributes, overwrite))?;
+    let group = away(py, || match place {
+        Given::Path(path) => crate::Group::create(path, version, &attributes, overwrite),
+        Given::Store(store, name) => crate::Group::create_from(store, name, version, &attributes, overwrite),
+        Given::Bytes(_) => Err(no_store()),
+    })?;
     let root = Arc::new(Root { source: path.clone().unbind(), goal, is_writable: true });
     object(py, &root, Node::Group(group), String::new())
 }
 
-/// Make a new array on a disk that is in no group, and otherwise as `Group.create_array` does.
+/// Make a new array that is in no group, and otherwise as `Group.create_array` does.
 #[pyfunction]
 #[pyo3(signature = (path, data=None, *, shape=None, dtype=None, chunks=None, shards=None, codecs=None,
     fill_value=None, order="C", separator=None, dimensions=None, attributes=None, version=3, overwrite=false,
@@ -795,12 +792,16 @@ fn create_array<'py>(
     overwrite: bool,
     threads: Option<usize>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let (py, place) = (path.py(), path_of(path)?);
+    let (py, place) = (path.py(), given(path)?);
     let given = New { data, shape, dtype, chunks, shards, codecs, fill_value, dimensions, attributes };
     let (about, taken) = given.describe(order, separator)?;
     let threads = threads.unwrap_or_else(pool::available);
     let array = away(py, || {
-        let array = Array::create(&place, version, &about, overwrite)?;
+        let array = match place {
+            Given::Path(path) => Array::create(path, version, &about, overwrite)?,
+            Given::Store(store, name) => Array::create_from(store, name, version, &about, overwrite)?,
+            Given::Bytes(_) => return Err(no_store()),
+        };
         fill_new(&array, taken.as_ref(), threads)?;
         Ok(array)
     })?;

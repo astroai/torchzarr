@@ -39,7 +39,7 @@ impl Node {
         Node::expect(far.name(), Some(&far))
     }
 
-    fn find(path: &Path, far: Option<&Arc<Files>>) -> Result<Option<Node>> {
+    pub(crate) fn find(path: &Path, far: Option<&Arc<Files>>) -> Result<Option<Node>> {
         match Group::find(path, far)? {
             Some(group) => Ok(Some(Node::Group(group))),
             None => Ok(find_array(path, far, &mut Seen::default())?.map(Node::of)),
@@ -63,7 +63,7 @@ pub struct Group {
     attributes: Map,
     version: u8,
     /// The store that has it, if it is not on a disk.
-    far: Option<Arc<Files>>,
+    pub(crate) far: Option<Arc<Files>>,
     /// The arrays that somebody has opened, in this group and in those that come from it.
     arrays: Arc<Arrays>,
 }
@@ -75,6 +75,8 @@ struct Arrays(Lock<HashMap<PathBuf, Known>>);
 
 struct Known {
     array: Array,
+    /// That of the files on a server, if it is there.
+    version: Option<Version>,
     /// The files that describe it, if they are on a disk.
     files: Vec<Described>,
 }
@@ -94,27 +96,27 @@ impl std::fmt::Debug for Arrays {
 
 impl Arrays {
     /// The array at a path, if somebody has opened it and its description is still the same.
-    fn get(&self, path: &Path) -> Option<Array> {
+    fn get(&self, path: &Path, far: Option<&Arc<Files>>) -> Option<Array> {
         let (array, files) = {
             let known = self.0.lock();
-            let known = known.get(path)?;
+            // On a server, only what this process has changed is another one.
+            let known = known.get(path).filter(|known| known.version == far.map(|far| far.version()))?;
             (known.array.clone(), known.files.clone())
         };
-        // What is open on a server does not change, and has no files here.
         let is_same = files.iter().all(|(name, version)| *version == Version::at(&path.join(name)).ok());
         is_same.then_some(array)
     }
 
     /// Open an array, if there is one.
     fn open(&self, path: &Path, far: Option<&Arc<Files>>) -> Result<Option<Array>> {
-        let mut seen = Seen::default();
+        let (mut seen, version) = (Seen::default(), far.map(|far| far.version()));
         let array = find_array(path, far, &mut seen)?;
         if let (Some(array), false) = (&array, seen.is_young) {
             let mut known = self.0.lock();
             if known.len() >= MOST_OPEN {
                 known.clear();
             }
-            known.insert(path.to_owned(), Known { array: array.clone(), files: seen.files });
+            known.insert(path.to_owned(), Known { array: array.clone(), version, files: seen.files });
         }
         Ok(array)
     }
@@ -145,7 +147,7 @@ impl Group {
         Group::find(far.name(), Some(&far))
     }
 
-    fn expect(path: &Path, far: Option<&Arc<Files>>) -> Result<Group> {
+    pub(crate) fn expect(path: &Path, far: Option<&Arc<Files>>) -> Result<Group> {
         let group = Group::find(path, far)?;
         group.ok_or_else(|| Error::Missing(format!("{}: this is no group of Zarr", path.display())))
     }
@@ -250,7 +252,7 @@ impl Group {
     /// this way stays open, because in Python, many ask for it by its name for each batch.
     pub fn find_node(&self, name: &str) -> Result<Option<Node>> {
         let (path, far) = (self.inside(name)?, self.far.as_ref());
-        if let Some(array) = self.arrays.get(&path) {
+        if let Some(array) = self.arrays.get(&path, far) {
             return Ok(Some(Node::of(array)));
         }
         match Group::find(&path, far)? {

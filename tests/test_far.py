@@ -71,6 +71,33 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     do_HEAD = do_GET
 
+    def do_PUT(self):
+        server, name = self.server, self.path.lstrip("/")
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        with server.lock:
+            server.questions.append((self.command, name))
+            server.times[self.command, name] += 1
+            times = server.times[self.command, name]
+            server.busy += 1
+            server.most = max(server.most, server.busy)
+        time.sleep(server.delay)
+        status, answer = server.change(name, times, body) or (200, b"")
+        path = server.folder / name
+        if status == 200 and self.command == "PUT":
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(body)
+        elif status == 200:
+            status = 200 if path.exists() else 404
+            path.unlink(missing_ok=True)
+        with server.lock:
+            server.busy -= 1
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(answer)))
+        self.end_headers()
+        self.wfile.write(answer)
+
+    do_DELETE = do_PUT
+
     def find(self, path, part):
         if not path.is_file():
             return 404, b""
@@ -260,3 +287,148 @@ def test_answers_that_fail(server, tmp_path):
     server.change = lambda path, times, body: (200, body[:-9]) if "/c/" in path else None
     with pytest.raises(OSError):
         torchzarr.open(server / "a.zarr")["v2"].crops([[0, 0, 0]], (30, 30))
+
+
+class System(fsspec.get_filesystem_class("http")):
+    """The one of fsspec can write files over HTTP, but does not delete any."""
+
+    async def _rm_file(self, path, **options):
+        session = await self.set_session()
+        async with session.delete(path) as answer:
+            self._raise_not_found_for_status(answer, path)
+
+
+@pytest.fixture
+def writable(server):
+    """The same server, for paths and not for addresses."""
+    system = System(skip_instance_cache=True)
+    yield lambda name: fsspec.FSMap(server / name, system)
+
+
+def is_same(server, name, array, expected):
+    """What a server has for an array, as zarr-python reads it from its folder, and as this library does here and there."""
+    np.testing.assert_array_equal(array[...], expected)
+    np.testing.assert_array_equal(zarr.open(server.folder / name, mode="r")[...], expected)
+    np.testing.assert_array_equal(torchzarr.open(server / name)[...], expected)
+
+
+@pytest.mark.filterwarnings("ignore")
+@pytest.mark.parametrize(("version", "shards"), [(2, None), (3, None), (3, (8, 6))])
+def test_writes(server, writable, version, shards):
+    values = rng.normal(size=(30, 20)).astype("f4")
+    options = {"chunks": (4, 3), "shards": shards, "version": version, "attributes": {"a": 1}}
+    array = torchzarr.create_array(writable("x"), values, **options)
+    is_same(server, "x", array, values)
+    old = torchzarr.open(writable("x"), mode="r+")
+    # Those who read the same rows again and again have them in memory.
+    assert all(old[5:7].shape == (2, 20) for _ in range(4))
+    for key in [(slice(5, 7), 3), (slice(None), slice(2, 19)), (slice(None, None, 3), 1), (6, 6), slice(None)]:
+        values[key] = rng.normal(size=values[key].shape)
+        old[key] = values[key]
+        is_same(server, "x", old, values)
+    more = rng.normal(size=(5, 20)).astype("f4")
+    old.append(more)
+    values = np.concatenate([values, more])
+    is_same(server, "x", old, values)
+    old.resize((9, 25))
+    old.update_attributes({"b": [None, 2.5]})
+    assert torchzarr.open(server / "x").attributes == {"a": 1, "b": [None, 2.5]}
+    is_same(server, "x", old, np.pad(values[:9], ((0, 0), (0, 5))))
+    old.resize((40, 25))
+    is_same(server, "x", old, np.pad(values[:9], ((0, 31), (0, 5))))
+    old[:] = 0
+    files = [file for file in (server.folder / "x").rglob("*") if file.is_file()]
+    assert {file.name for file in files} == ({"zarr.json"} if version == 3 else {".zarray", ".zattrs"})
+
+
+@pytest.mark.filterwarnings("ignore")
+@pytest.mark.parametrize("version", [2, 3])
+def test_groups_that_are_made_there(version):
+    system = fsspec.filesystem("memory")
+    place = f"memory://made/{version}"
+    group = torchzarr.create(place, version=version, attributes={"title": "t"})
+    group.create_array("x", np.arange(10.0), chunks=3)
+    group.create_array("deep/down/y", ["a", "b"], attributes={"n": 1})
+    assert group.keys() == ["deep", "x"]
+    with pytest.raises(ValueError, match="there is a group or an array of Zarr already"):
+        torchzarr.create(place, version=version)
+    with pytest.raises(ValueError, match="there is a group or an array of Zarr already"):
+        group.create_array("x", [1])
+    group.consolidate()
+    summary = zarr.open_consolidated(place).metadata.consolidated_metadata
+    assert set(summary.metadata) >= {"deep", "x"}
+    # Now the server has all descriptions in one place.
+    again = torchzarr.open(place, mode="r+")
+    again.create_array("z", torch.arange(4))
+    assert again.keys() == ["deep", "x", "z"]
+    assert again["z"][:].tolist() == [0, 1, 2, 3]
+    x = again["x"]
+    x[2:4] = 7
+    x.append([1.0, 2.0])
+    assert again["x"].shape == (12,)
+    assert again["x"][:].tolist() == [0, 1, 7, 7, 4, 5, 6, 7, 8, 9, 1, 2]
+    again["x"].attributes = {"units": "K"}
+    assert again["x"].attributes["units"] == "K"
+    again.attributes = {"title": "new"}
+    np.testing.assert_array_equal(zarr.open(place, use_consolidated=False)["x"][:], again["x"][:])
+    del again["deep"]
+    assert again.keys() == ["x", "z"]
+    assert not system.find(f"/made/{version}/deep")
+    again.create_array("z", [1.5], overwrite=True)
+    again.consolidate()
+    assert torchzarr.open(place)["z"][:].tolist() == [1.5]
+    group = torchzarr.create(place, overwrite=True)
+    assert group.keys() == []
+    assert len(system.find(f"/made/{version}")) == 1
+
+
+@pytest.mark.parametrize("shards", [None, (8, 8)])
+def test_many_files_at_the_same_time(server, shards):
+    server.delay = 0.1
+    values = torch.randn(64, 8)
+    options = {"chunks": (2, 8), "shards": shards, "codecs": []}
+    # Three questions for what is there, one for the description, and one for the chunks.
+    array = in_time(server, 12, lambda: torchzarr.create_array(server / "x", values, overwrite=True, **options))
+    array[:, 3] = 5
+    server.take()
+    in_time(server, 4, lambda: array.__setitem__((slice(None), 3), 6))
+    asked = server.take()
+    count = 8 if shards else 32
+    assert len(asked) % (2 * count) == 0
+    values[:, 3] = 6
+    np.testing.assert_array_equal(zarr.open(server.folder / "x")[:], values)
+
+
+def test_a_server_that_fails(server):
+    array = torchzarr.create_array(server / "x", torch.arange(12.0), chunks=4)
+    # A busy server gets the file again.
+    server.change = lambda name, times, body: (503, b"") if name == "x/c/1" and times < 6 and times % 2 == 0 else None
+    array[2:6] = -1
+    assert array[:6].tolist() == [0, 1, -1, -1, -1, -1]
+    server.change = lambda name, times, body: (403, b"") if name == "x/c/2" else None
+    with pytest.raises((OSError, PermissionError), match="x/c/2|403|Forbidden"):
+        array[7:] = 5
+    server.change = lambda name, times, body: None
+    assert array[8:].tolist() in ([8, 9, 10, 11], [5] * 4)
+    assert array[7] == 5
+
+
+def test_nobody_reads_an_old_chunk(writable):
+    """Threads read all the time while another one writes. Whoever begins after a write finds what that wrote."""
+    array = torchzarr.create_array(writable("x"), torch.zeros(1000, dtype=torch.int64), chunks=1000)
+    done, failed = 0, []
+
+    def read():
+        while done < 30:
+            before = done
+            value = array[5:8]
+            if value.min() < before or len(set(value.tolist())) > 1:
+                failed.append((before, value))
+
+    threads = [threading.Thread(target=read) for _ in range(3)]
+    [thread.start() for thread in threads]
+    for i in range(1, 31):
+        array[:] = i
+        done = i
+    [thread.join() for thread in threads]
+    assert not failed

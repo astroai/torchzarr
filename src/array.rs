@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use bolide_base::steady::steady;
 use bolide_base::{DType, Error, Result, pool};
+use bolide_codecs::Buffer;
 use serde_json::Value;
 
 use crate::Map;
@@ -404,7 +405,7 @@ impl Array {
             }
             chunks.entry(chunk).or_default().push((inside, to));
         }
-        let opened = Opened::default();
+        let opened = self.opened();
         let found = pool::map_each(chunks.into_iter().collect(), threads, |(chunk, wanted)| {
             let values = self.read_chunk_of_text(&chunk, &opened)?;
             let value = |(inside, to): (usize, usize)| match &values {
@@ -423,9 +424,9 @@ impl Array {
         Ok(values)
     }
 
-    pub(crate) fn read_chunk_of_text(&self, place: &[usize], opened: &Opened) -> Result<Option<Vec<Vec<u8>>>> {
+    fn read_chunk_of_text(&self, place: &[usize], opened: &Opened) -> Result<Option<Vec<Vec<u8>>>> {
         let mut tries = 0;
-        let read = |rooms: &mut [Room]| {
+        let mut read = |rooms: &mut [Room]| {
             if tries > 0 {
                 self.forget(place, opened);
             }
@@ -437,14 +438,23 @@ impl Array {
             let result = chunk.read_at(packed.sized(chunk.size() as usize)?, 0);
             chunk.check()?;
             result?;
-            let packed = self.codecs.checked(packed.bytes())?;
-            // Nobody knows before how long it will be. Memory that stays empty costs nothing.
-            let unpacked = unpacked.sized(LONGEST_TEXT)?;
-            let size = Desk::with(|desk| self.codecs.decode(desk, packed, &self.chunks, unpacked))?;
-            values_of_any_length(&unpacked[..size]).map(Some)
+            self.texts_in(packed.bytes(), unpacked).map(Some)
         };
-        let mut read = read;
         steady(|| Room::with(1, &mut read))
+    }
+
+    /// All text of a chunk whose file has these bytes.
+    pub(crate) fn texts_in(&self, packed: &[u8], room: &mut Buffer) -> Result<Vec<Vec<u8>>> {
+        let packed = self.codecs.checked(packed)?;
+        // Nobody knows before how long it will be. Memory that stays empty costs nothing.
+        let unpacked = room.sized(LONGEST_TEXT)?;
+        let size = Desk::with(|desk| self.codecs.decode(desk, packed, &self.chunks, unpacked))?;
+        values_of_any_length(&unpacked[..size])
+    }
+
+    /// What a read that begins now knows of its files, which is nothing yet.
+    pub(crate) fn opened(&self) -> Opened {
+        Opened::new(self.far.as_deref())
     }
 }
 

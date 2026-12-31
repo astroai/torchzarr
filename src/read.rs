@@ -15,7 +15,7 @@ use bolide_gather::{Block, Encoding, Gather, Goal, Origin, each_part, meanwhile,
 
 use crate::Array;
 use crate::ahead::{self, Ahead};
-use crate::chunk::{Chunk, FAR, Opened};
+use crate::chunk::{Chunk, Opened};
 use crate::codec::{Codec, Desk, Layout, MOST_KEPT, PART, Room, fetch};
 use crate::error::{argument, damaged, unsupported};
 use crate::kept::Found;
@@ -161,7 +161,7 @@ impl Array {
     pub fn ask(&self) -> Vec<Asked> {
         // Nobody knows how long text is, but chunks of it are short.
         let bytes = self.size().map_or(0, |_| self.stored * self.chunks.iter().product::<usize>());
-        let (places, opened) = (self.places().take(ahead::window(bytes)), Opened::default());
+        let (places, opened) = (self.places().take(ahead::window(bytes)), self.opened());
         if let Some(far) = &self.far {
             let asked = self.ask_for(far, &places.collect::<Vec<_>>(), &opened);
             return asked.unwrap_or_default().into_iter().flatten().collect();
@@ -179,7 +179,7 @@ impl Array {
         match &self.far {
             Some(far) => {
                 let places = self.places_ahead(axes, rows, section, 1);
-                let asked = self.ask_for(far, &places, &Opened::default());
+                let asked = self.ask_for(far, &places, &self.opened());
                 asked.unwrap_or_default().into_iter().flatten().collect()
             }
             None if is_slow() => {
@@ -209,15 +209,7 @@ impl Array {
         if let Some(row) = rows.iter().find(|&&row| row >= count) {
             return Err(argument!("{}: there is no row {row}, because there are {count}", self.path().display()));
         }
-        Ok(Read {
-            array: self,
-            axes,
-            rows,
-            section,
-            size: self.stored,
-            out_size: self.size()?,
-            opened: Opened::default(),
-        })
+        Ok(Read { array: self, axes, rows, section, size: self.stored, out_size: self.size()?, opened: self.opened() })
     }
 }
 
@@ -551,7 +543,7 @@ impl Read<'_> {
         let (array, place) = (self.array, &*part.place);
         // What somebody has unpacked before may still be here.
         let mut found = part.find(|| match array.far {
-            Some(_) => Some(FAR),
+            Some(_) => Some(self.opened.version),
             None => Version::at(&array.path_of(place)).ok(),
         });
         if found.is_all() {
@@ -579,9 +571,10 @@ impl Read<'_> {
             let values = self.unpack(&chunk, part, found, target.as_deref_mut(), room, threads);
             chunk.check()?;
             let values = values?;
+            let version = chunk.version();
             if let Some(bytes) = chunk.piece().filter(|_| part.is_small(part.chunk_bytes)) {
                 let is_one_block = !matches!(array.codecs.codec, Codec::Blosc(..));
-                array.kept.keep_packed(part.number, bytes, is_one_block);
+                array.kept.keep_packed(part.number, (version, bytes), is_one_block);
             }
             Ok(values)
         };

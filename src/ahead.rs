@@ -82,7 +82,7 @@ impl Array {
         let (mut wanted, mut seen) = (Vec::new(), HashSet::new());
         for (shard, _) in places.iter().map(|place| shards.split(place)) {
             let number = shards.number(&shard);
-            if seen.insert(number) && shards.known(number).is_none() {
+            if seen.insert(number) && shards.known(number, far.version()).is_none() {
                 wanted.push(far.wanted(&self.path_named(&shard), shards.place_of_table()));
             }
         }
@@ -99,7 +99,7 @@ impl Array {
             if opened.get(number).is_some() || !seen.insert(number) {
                 continue;
             }
-            match shards.known(number) {
+            match shards.known(number, opened.version) {
                 Some(shard) => opened.insert(number, Some(Arc::new(shard))),
                 None => missing.push((number, self.path_named(&shard))),
             }
@@ -109,7 +109,7 @@ impl Array {
             let asked = far.ask(&wanted.collect::<Vec<_>>())?;
             for ((number, path), asked) in some.iter().zip(asked) {
                 let shard = asked.wait().and_then(|table| {
-                    let shard = table.map(|table| shards.received(*number, table.get()));
+                    let shard = table.map(|table| shards.received(*number, table.get(), opened.version));
                     shard.transpose()
                 });
                 let shard = shard.map_err(|error| error.at(path.display()))?;
@@ -138,8 +138,8 @@ impl Array {
     /// A chunk from a server, if somebody wrote it. The read that wants it may have asked for it already.
     pub(crate) fn chunk_from_afar(&self, far: &Files, place: &[usize], opened: &Opened) -> Result<Option<Chunk>> {
         let (number, path) = (self.number(place), self.path_of(place));
-        if let Some(bytes) = self.kept.packed(number) {
-            return Ok(Some(Chunk::from_afar(bytes, path)));
+        if let Some(bytes) = self.kept.packed(number, opened.version) {
+            return Ok(Some(Chunk::from_afar(bytes, path, opened.version)));
         }
         let ahead = opened.ahead.as_ref();
         let asked = ahead.map(|ahead| ahead.take(self, far, number, opened)).transpose()?;
@@ -149,6 +149,6 @@ impl Array {
         };
         let Some(asked) = asked else { return Ok(None) };
         let bytes = asked.wait().map_err(|error| error.at(path.display()))?;
-        Ok(bytes.map(|bytes| Chunk::from_afar(bytes, path)))
+        Ok(bytes.map(|bytes| Chunk::from_afar(bytes, path, opened.version)))
     }
 }

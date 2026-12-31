@@ -10,7 +10,6 @@ use bolide_base::{DType, Error, Result, pool};
 use bolide_codecs::zfp::Zfp;
 use bolide_codecs::{Blosc, BloscCodec, Buffer, Decoder, Encoder, Sort, lz4};
 use bolide_gather::{each_part, in_order};
-use libdeflater::{CompressionLvl, Compressor};
 use lzma_rust2::{CheckType, LzmaOptions, LzmaReader, LzmaWriter, XzOptions, XzReader, XzWriter};
 use pco::data_types::NumberType;
 use pco::standalone::{FileDecompressor, simple_compress, simple_decompress_into};
@@ -245,19 +244,7 @@ impl Codec {
                 let level = i32::try_from(number(about, "level", 0)?).unwrap_or(i32::MAX);
                 press.encoder.zstd(level, bytes, out)
             }
-            Codec::Gzip(about) => {
-                let level = level(about, 1, 9)? as u8;
-                let gzip = match &mut press.gzip {
-                    Some((known, gzip)) if *known == level => gzip,
-                    other => {
-                        let level_of_gzip = CompressionLvl::new(level.into()).unwrap_or_default();
-                        &mut other.insert((level, Compressor::new(level_of_gzip))).1
-                    }
-                };
-                let most = gzip.gzip_compress_bound(bytes.len());
-                let packed = gzip.gzip_compress(bytes, out.sized(most)?);
-                packed.map_err(|error| Error::Internal(format!("gzip failed: {error}")))
-            }
+            Codec::Gzip(about) => press.encoder.gzip(level(about, 1, 9)? as u8, bytes, out),
             Codec::Zlib(about) => press.encoder.zlib(level(about, 6, 9)? as u8, bytes, out),
             Codec::Bzip2(about) => press.encoder.bzip2(level(about, 1, 9)? as u32, bytes, out),
             Codec::Lz4 => {
@@ -510,13 +497,11 @@ pub struct Desk {
 #[derive(Default)]
 pub struct Press {
     encoder: Encoder,
-    gzip: Option<(u8, Compressor)>,
     room: Buffer,
     /// What a chunk is on the way from its values to its file.
     pub between: [Buffer; 2],
-    /// The values of a chunk, and the bytes of its file.
+    /// The values of a chunk.
     pub values: Buffer,
-    pub file: Buffer,
 }
 
 /// The same for a chunk whose blocks may be done by others: its file, and what was in it.
@@ -556,8 +541,8 @@ impl Press {
         PRESS.with(|press| {
             let Ok(mut press) = press.try_borrow_mut() else { return work(&mut Press::default()) };
             let result = work(&mut press);
-            let Press { room, between: [near, far], values, file, .. } = &mut *press;
-            [room, near, far, values, file].into_iter().for_each(|room| room.shrink(MOST_KEPT));
+            let Press { room, between: [near, far], values, .. } = &mut *press;
+            [room, near, far, values].into_iter().for_each(|room| room.shrink(MOST_KEPT));
             result
         })
     }

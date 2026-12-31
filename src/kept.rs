@@ -35,7 +35,7 @@ pub struct Kept {
     tries: AtomicUsize,
     /// Chunks as a server has sent them, by their numbers. They stay when somebody wants a part of one for the first time,
     /// because to get them again takes much longer than to unpack them.
-    packed: Recent<usize, Piece>,
+    packed: Recent<usize, (Version, Piece)>,
 }
 
 impl Default for Kept {
@@ -129,18 +129,18 @@ impl Kept {
     }
 
     /// A chunk as a server has sent it.
-    pub fn packed(&self, chunk: usize) -> Option<Piece> {
-        self.packed.get(chunk)
+    pub fn packed(&self, chunk: usize, version: Version) -> Option<Piece> {
+        self.packed.get(chunk).filter(|(kept, _)| *kept == version).map(|(_, bytes)| bytes)
     }
 
     /// Keep one of those, unless all of it is here already.
-    pub fn keep_packed(&self, chunk: usize, bytes: Piece, is_one_block: bool) {
+    pub fn keep_packed(&self, chunk: usize, (version, bytes): (Version, Piece), is_one_block: bool) {
         if is_one_block && self.has((chunk, 0)) {
             return self.packed.let_go([chunk]);
         }
         let bytes = bytes.alone();
         let memory = bytes.get().len();
-        self.packed.keep(chunk, bytes, memory, true);
+        self.packed.keep(chunk, (version, bytes), memory, true);
     }
 }
 

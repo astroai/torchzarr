@@ -3,7 +3,6 @@
 use bolide_base::{Result, pool, slow};
 use bolide_far::Asked;
 
-use crate::chunk::Opened;
 use crate::error::argument;
 use crate::read::chunks_of;
 use crate::{Array, Span, ahead};
@@ -67,7 +66,7 @@ impl Array {
             places.sort_unstable();
             places.dedup();
             places.retain(|place| !self.is_here(place));
-            let _answers = self.ask_for(far, &places, &Opened::default())?;
+            let _answers = self.ask_for(far, &places, &self.opened())?;
             read(some)?;
         }
         Ok(())
@@ -75,8 +74,8 @@ impl Array {
 
     /// Whether a chunk from a server is here already, or at least a part of it.
     pub(crate) fn is_here(&self, place: &[usize]) -> bool {
-        let number = self.number(place);
-        self.kept.has((number, 0)) || self.kept.packed(number).is_some()
+        let (number, version) = (self.number(place), self.opened().version);
+        self.kept.has((number, 0)) || self.kept.packed(number, version).is_some()
     }
 }
 
@@ -93,6 +92,6 @@ pub fn ask_all(parts: &[(&Array, usize, &[u64], &[Span])]) -> Vec<Asked> {
     }
     // Only the tables of shards say where the chunks are. Those of all arrays are on their way before anybody waits.
     let _tables: Vec<_> = far.iter().map(|(array, far, places)| array.ask_tables(far, places)).collect();
-    let asked = far.iter().map(|(array, far, places)| array.ask_for(far, places, &Opened::default()));
+    let asked = far.iter().map(|(array, far, places)| array.ask_for(far, places, &array.opened()));
     asked.flat_map(Result::unwrap_or_default).flatten().collect()
 }

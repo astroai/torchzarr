@@ -1,33 +1,49 @@
 //! Makes, changes and removes groups and arrays.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use bolide_base::changing::Changing;
 use bolide_base::{Error, Result};
+use bolide_far::Store;
 use serde_json::{Value, json};
 
 use crate::chunk::places;
-use crate::create::{Files, New};
+use crate::create::{Files as Descriptions, New};
 use crate::error::{argument, damaged, unsupported};
+use crate::far::Files;
 use crate::group::{find_array, json};
 use crate::write::{Along, hold, publish, remove};
 use crate::{Array, Group, Map, Node};
 
 /// The files that make a folder a group or an array.
 const SIGNS: [&str; 3] = ["zarr.json", ".zarray", ".zgroup"];
+/// What else says something about one.
+const OTHERS: [&str; 2] = [".zattrs", ".zmetadata"];
+
+/// The store that has a file, if it is not on a disk.
+type Far<'a> = Option<&'a Arc<Files>>;
 
 impl Group {
     /// Make a new group on a disk, in version 2 or 3 of Zarr. What Zarr has at this path is an error, unless it may be
     /// `replaced`, with everything in it. Arrays and groups that are in a folder without a description stay as they are.
     pub fn create(path: impl AsRef<Path>, version: u8, attributes: &Map, replaces: bool) -> Result<Group> {
-        let files = match version {
-            2 => vec![(".zattrs", attributes.clone().into()), (".zgroup", json!({"zarr_format": 2}))],
-            3 => vec![("zarr.json", json!({"zarr_format": 3, "node_type": "group", "attributes": attributes}))],
-            _ => return Err(argument!("this version does not write version {version} of Zarr")),
-        };
-        let files = files.into_iter().filter(|(name, _)| *name != ".zattrs" || !attributes.is_empty());
-        create(path.as_ref(), files.collect(), replaces)?;
+        create(path.as_ref(), group(version, attributes)?, replaces, None)?;
         Group::open(path.as_ref())
+    }
+
+    /// The same on a server, with what [`Group::open_from`] takes.
+    pub fn create_from(
+        store: Arc<dyn Store>,
+        name: impl Into<PathBuf>,
+        version: u8,
+        attributes: &Map,
+        replaces: bool,
+    ) -> Result<Group> {
+        let far = Files::open(store, name)?;
+        create(far.name(), group(version, attributes)?, replaces, Some(&far))?;
+        Group::expect(far.name(), Some(&far))
     }
 
     /// Make a new group in this one, in the same version. If the name has several parts, those in front of the last one
@@ -35,91 +51,91 @@ impl Group {
     pub fn create_group(&self, name: &str, attributes: &Map, replaces: bool) -> Result<Group> {
         let path = self.inside(name)?;
         self.make_way(name)?;
-        Group::create(path, self.version(), attributes, replaces)?;
+        create(&path, group(self.version(), attributes)?, replaces, self.far.as_ref())?;
         self.group(name)
     }
 
     /// The same for an array.
     pub fn create_array(&self, name: &str, about: &New, replaces: bool) -> Result<Array> {
-        let (path, version) = (self.inside(name)?, self.version());
-        let files = files_of(&path, about, version)?;
+        let path = self.inside(name)?;
+        let files = array(&path, about, self.version())?;
         self.make_way(name)?;
-        create(&path, files, replaces)?;
+        create(&path, files, replaces, self.far.as_ref())?;
         self.array(name)
     }
 
     /// Make groups of all folders on the way to this name.
     fn make_way(&self, name: &str) -> Result<()> {
-        if self.is_far() {
-            return Err(unsupported!("{}: this version does not write to servers", self.path().display()));
-        }
         for (end, _) in name.match_indices('/') {
             let folder = &name[..end];
             if self.has_array(folder) {
                 return Err(argument!("{}: {folder} is an array, and has room for nothing", self.path().display()));
             }
             if !self.has_group(folder) {
-                Group::create(self.inside(folder)?, self.version(), &Map::new(), false)?;
+                let files = group(self.version(), &Map::new())?;
+                create(&self.inside(folder)?, files, false, self.far.as_ref())?;
             }
         }
         Ok(())
     }
 
-    /// Remove a group or an array in this one from the disk, with everything in it.
+    /// Remove a group or an array in this one, with everything in it.
     pub fn remove(&self, name: &str) -> Result<()> {
-        if self.is_far() {
-            return Err(unsupported!("{}: this version does not write to servers", self.path().display()));
-        }
-        let path = self.inside(name)?;
-        if !is_node(&path) {
+        let (path, far) = (self.inside(name)?, self.far.as_ref());
+        if !is_node(&path, far)? {
             return Err(Error::Missing(format!("{}: there is no group or array of Zarr", path.display())));
         }
-        remove_all(&path)
+        remove_all(&path, far)
     }
 
     /// The same group with these attributes in place of the ones that it had.
     pub fn with_attributes(&self, attributes: &Map) -> Result<Group> {
-        set_attributes(self.path(), self.is_far(), self.version(), attributes)?;
-        Group::open(self.path())
+        let far = self.far.as_ref();
+        set_attributes(self.path(), self.version(), attributes, far)?;
+        Group::expect(self.path(), far)
     }
 
     /// Put the descriptions of everything in this group into its own, so that a server gets one question for all of them.
     /// Whoever changes a description later has to do this again.
     pub fn consolidate(&self) -> Result<()> {
-        let mut all = Map::new();
+        let (mut all, far) = (Map::new(), self.far.as_ref());
+        if let Some(far) = far {
+            // What somebody has put into one place before is of no use here.
+            far.forget();
+        }
         self.collect("", &mut all)?;
         if self.version() == 2 {
             for name in [".zgroup", ".zattrs"] {
-                if let Some(about) = json(&self.path().join(name), None)? {
+                if let Some(about) = json(&self.path().join(name), far)? {
                     all.insert(name.into(), about);
                 }
             }
             let about = json!({"zarr_consolidated_format": 1, "metadata": all});
-            return publish(&self.path().join(".zmetadata"), &text(&about), true).map(drop);
+            return write(&self.path().join(".zmetadata"), &about, true, far).map(drop);
         }
-        edit(&self.path().join("zarr.json"), |about| {
-            let all = json!({"kind": "inline", "must_understand": false, "metadata": all});
-            about.insert("consolidated_metadata".into(), all);
-            Ok(())
-        })
+        let mut edit = Edit::begin(self.path(), "zarr.json", far)?;
+        let all = json!({"kind": "inline", "must_understand": false, "metadata": all});
+        edit.about.insert("consolidated_metadata".into(), all);
+        edit.write(far)
     }
 
     /// The descriptions of everything in this group, whose own path is `place`.
     fn collect(&self, place: &str, all: &mut Map) -> Result<()> {
+        let far = self.far.as_ref();
         for name in self.names()? {
             let Some(node) = self.find_node(&name)? else { continue };
             let (path, place) = match &node {
                 Node::Group(group) => (group.path(), format!("{place}{name}")),
                 Node::Array(array) => (array.path(), format!("{place}{name}")),
             };
-            if let Some(mut about) = json(&path.join("zarr.json"), None)? {
+            if let Some(mut about) = json(&path.join("zarr.json"), far)? {
                 if let Value::Object(about) = &mut about {
                     about.remove("consolidated_metadata");
                 }
                 all.insert(place.clone(), about);
             } else {
                 for file in [".zgroup", ".zarray", ".zattrs"] {
-                    if let Some(about) = json(&path.join(file), None)? {
+                    if let Some(about) = json(&path.join(file), far)? {
                         all.insert(format!("{place}/{file}"), about);
                     }
                 }
@@ -135,21 +151,34 @@ impl Group {
 impl Array {
     /// Make a new array on a disk that is in no group.
     pub fn create(path: impl AsRef<Path>, version: u8, about: &New, replaces: bool) -> Result<Array> {
-        create(path.as_ref(), files_of(path.as_ref(), about, version)?, replaces)?;
-        Array::open(path.as_ref())
+        let path = path.as_ref();
+        create(path, array(path, about, version)?, replaces, None)?;
+        Array::expect(path, None)
     }
 
-    /// The array at this path on a disk.
-    pub fn open(path: &Path) -> Result<Array> {
-        let array = find_array(path, None, &mut Default::default())?;
+    /// The same on a server.
+    pub fn create_from(
+        store: Arc<dyn Store>,
+        name: impl Into<PathBuf>,
+        version: u8,
+        about: &New,
+        replaces: bool,
+    ) -> Result<Array> {
+        let far = Files::open(store, name)?;
+        create(far.name(), array(far.name(), about, version)?, replaces, Some(&far))?;
+        Array::expect(far.name(), Some(&far))
+    }
+
+    fn expect(path: &Path, far: Far) -> Result<Array> {
+        let array = find_array(path, far, &mut Default::default())?;
         array.ok_or_else(|| Error::Missing(format!("{}: this is no array of Zarr", path.display())))
     }
 
     /// The same array with these attributes in place of the ones that it had.
     pub fn with_attributes(&self, attributes: &Map) -> Result<Array> {
-        let version = if self.is_version_2 { 2 } else { 3 };
-        set_attributes(self.path(), self.is_far(), version, attributes)?;
-        Array::open(self.path())
+        let (version, far) = (if self.is_version_2 { 2 } else { 3 }, self.far.as_ref());
+        set_attributes(self.path(), version, attributes, far)?;
+        Array::expect(self.path(), far)
     }
 
     /// The same array with another shape. Values that are not inside of that any more are gone, also if it becomes longer
@@ -160,7 +189,7 @@ impl Array {
 
     /// The same array with more values at the end of an axis, which `write` puts there: it gets the longer array, and the
     /// first new place. Nobody sees the array longer before that is done. If others append to it at the same time, also from
-    /// other processes, one comes after the other.
+    /// other processes, one comes after the other. A server has nothing for that, so there only one may append.
     pub fn appended(
         &self,
         axis: usize,
@@ -196,57 +225,58 @@ impl Array {
         write: impl FnOnce(&Array, &[usize]) -> Result<()>,
         threads: usize,
     ) -> Result<Array> {
-        if self.is_far() || self.stored != self.form.size().unwrap_or(1) {
-            let why = "this version does not write to servers, or only a field of records";
-            return Err(unsupported!("{}: {why}", self.path().display()));
+        let (path, far) = (self.path(), self.far.as_ref());
+        if self.stored != self.form.size().unwrap_or(1) {
+            return Err(unsupported!("{}: a field of records changes together with the others", path.display()));
         }
-        let path = self.path();
-        let file = path.join(if self.is_version_2 { ".zarray" } else { "zarr.json" });
-        // Nobody else may change it before this is done.
-        let held = hold(&file)?;
-        let mut about = json(&file, None)?.filter(|_| held.is_some());
-        let about = about.as_mut().and_then(Value::as_object_mut);
-        let about = about.ok_or_else(|| Error::Missing(format!("{}: the array is gone", path.display())))?;
-        let old = Array::open(path)?;
+        let name = if self.is_version_2 { ".zarray" } else { "zarr.json" };
+        let mut edit = Edit::begin(path, name, far)?;
+        let old = Array::expect(path, far)?;
         let shape = shape(&old.shape)?;
         if shape.len() != old.shape.len() {
             return Err(argument!("{}: {shape:?} is no shape for {} axes", path.display(), old.shape.len()));
         }
-        about.insert("shape".into(), json!(shape));
+        edit.about.insert("shape".into(), json!(shape));
         let new = old.with_shape(&shape)?;
         write(&new, &old.shape)?;
-        // The whole one that has those of all others in it is not right any more.
-        publish(&file, &text(about), true)?;
-        let is_shorter = |(new, old): (&usize, &usize)| new < old;
-        if shape.iter().zip(&old.shape).any(is_shorter) {
+        edit.write(far)?;
+        if shape.iter().zip(&old.shape).any(|(new, old)| new < old) {
             old.remove_outside(&shape)?;
             new.trim(threads)?;
         }
-        Array::open(path)
+        Array::expect(path, far)
     }
 
     /// Remove all files that have nothing which is inside of this shape.
     fn remove_outside(&self, shape: &[usize]) -> Result<()> {
-        let files = self.shards().unwrap_or_else(|| self.chunks.clone());
-        let grid = |shape: &[usize]| -> Vec<usize> {
-            shape.iter().zip(&files).map(|(length, file)| length.div_ceil(*file)).collect()
-        };
-        let staying = grid(shape);
-        for place in places(grid(&self.shape)) {
-            if place.iter().zip(&staying).any(|(place, count)| place >= count) {
-                remove(&self.path_named(&place))?;
-            }
+        let staying = self.files(shape);
+        let outside = places(self.files(&self.shape)).filter(|place| place.iter().zip(&staying).any(|(i, n)| i >= n));
+        let mut paths = outside.map(|place| self.path_named(&place));
+        match &self.far {
+            Some(far) => far.delete(paths),
+            None => paths.try_for_each(|path| remove(&path).map(drop)),
         }
-        Ok(())
+    }
+
+    /// How many files with chunks an array of this shape has along each axis.
+    fn files(&self, shape: &[usize]) -> Vec<usize> {
+        let files = self.shards().unwrap_or_else(|| self.chunks.clone());
+        shape.iter().zip(files).map(|(length, file)| length.div_ceil(file)).collect()
     }
 }
 
-fn is_node(path: &Path) -> bool {
-    SIGNS.iter().any(|name| path.join(name).is_file())
+/// The files that describe a new group.
+fn group(version: u8, attributes: &Map) -> Result<Descriptions> {
+    let files = match version {
+        2 => vec![(".zattrs", attributes.clone().into()), (".zgroup", json!({"zarr_format": 2}))],
+        3 => vec![("zarr.json", json!({"zarr_format": 3, "node_type": "group", "attributes": attributes}))],
+        _ => return Err(argument!("this version does not write version {version} of Zarr")),
+    };
+    Ok(files.into_iter().filter(|(name, _)| *name != ".zattrs" || !attributes.is_empty()).collect())
 }
 
 /// The files that describe a new array, if it is one that this version can read and write.
-fn files_of(path: &Path, about: &New, version: u8) -> Result<Files> {
+fn array(path: &Path, about: &New, version: u8) -> Result<Descriptions> {
     let files = about.describe(version)?;
     if let Some((_, about)) = files.last() {
         let array = match version {
@@ -258,22 +288,28 @@ fn files_of(path: &Path, about: &New, version: u8) -> Result<Files> {
     Ok(files)
 }
 
+fn is_node(path: &Path, far: Far) -> Result<bool> {
+    let Some(far) = far else { return Ok(SIGNS.iter().any(|name| path.join(name).is_file())) };
+    far.look_again(path)?;
+    Ok(far.has(path))
+}
+
 /// Write the files of a new group or array.
-fn create(path: &Path, files: Files, replaces: bool) -> Result<()> {
-    let is_there = is_node(path);
+fn create(path: &Path, files: Descriptions, replaces: bool, far: Far) -> Result<()> {
+    let is_there = is_node(path, far)?;
     if is_there && !replaces {
         return Err(argument!("{}: there is a group or an array of Zarr already", path.display()));
     }
     if is_there {
-        remove_all(path)?;
+        remove_all(path, far)?;
     }
     let is_array = files.iter().any(|(_, about)| about.get("shape").is_some());
-    if is_array && fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_some()) {
+    if far.is_none() && is_array && fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_some()) {
         return Err(argument!("{}: this folder has something else in it", path.display()));
     }
     for (name, about) in files {
         let file = path.join(name);
-        if !publish(&file, &text(&about), false)? {
+        if !write(&file, &about, false, far)? {
             return Err(argument!("{}: somebody else has just made this file", file.display()));
         }
     }
@@ -281,32 +317,71 @@ fn create(path: &Path, files: Files, replaces: bool) -> Result<()> {
 }
 
 /// First what makes it something of Zarr, so that nobody finds a half of it.
-fn remove_all(path: &Path) -> Result<()> {
-    SIGNS.iter().try_for_each(|name| remove(&path.join(name)).map(drop))?;
-    fs::remove_dir_all(path).map_err(|error| Error::io(path, &error))
+fn remove_all(path: &Path, far: Far) -> Result<()> {
+    let Some(far) = far else {
+        SIGNS.iter().try_for_each(|name| remove(&path.join(name)).map(drop))?;
+        return fs::remove_dir_all(path).map_err(|error| Error::io(path, &error));
+    };
+    // What somebody has put into one place before can lack something.
+    far.forget();
+    remove_from(path, far)
 }
 
-fn set_attributes(path: &Path, is_far: bool, version: u8, attributes: &Map) -> Result<()> {
-    if is_far {
-        return Err(unsupported!("{}: this version does not write to servers", path.display()));
+/// Remove what Zarr has there. Nobody says what else is in a folder on a server.
+fn remove_from(path: &Path, far: &Arc<Files>) -> Result<()> {
+    let node = Node::find(path, Some(far))?;
+    let names = if let Some(Node::Group(group)) = &node { group.names()? } else { Vec::new() };
+    far.delete(SIGNS.iter().chain(&OTHERS).map(|name| path.join(name)))?;
+    if let Some(Node::Array(array)) = &node {
+        far.delete(places(array.files(&array.shape)).map(|place| array.path_named(&place)))?;
     }
+    names.iter().try_for_each(|name| remove_from(&path.join(name), far))
+}
+
+fn set_attributes(path: &Path, version: u8, attributes: &Map, far: Far) -> Result<()> {
     if version == 2 {
-        return publish(&path.join(".zattrs"), &text(attributes), true).map(drop);
+        return write(&path.join(".zattrs"), attributes, true, far).map(drop);
     }
-    edit(&path.join("zarr.json"), |about| {
-        about.insert("attributes".into(), attributes.clone().into());
-        Ok(())
-    })
+    let mut edit = Edit::begin(path, "zarr.json", far)?;
+    edit.about.insert("attributes".into(), attributes.clone().into());
+    edit.write(far)
 }
 
-/// Change a description, and leave alone what nobody here knows of.
-fn edit(file: &Path, change: impl FnOnce(&mut Map) -> Result<()>) -> Result<()> {
-    let _held = hold(file)?;
-    let mut about = json(file, None)?.ok_or_else(|| Error::Missing(format!("{}: it is gone", file.display())))?;
-    change(about.as_object_mut().ok_or_else(|| damaged!("{}: this describes nothing", file.display()))?)?;
-    publish(file, &text(&about), true).map(drop)
+/// A description that somebody changes, with all that nobody here knows of. On a disk, nobody else can do so before this
+/// is dropped.
+struct Edit {
+    file: PathBuf,
+    about: Map,
+    _held: Option<Changing>,
 }
 
-fn text(about: &impl serde::Serialize) -> Vec<u8> {
-    serde_json::to_vec_pretty(about).unwrap_or_default()
+impl Edit {
+    fn begin(path: &Path, name: &str, far: Far) -> Result<Edit> {
+        let file = path.join(name);
+        let _held = match far {
+            Some(far) => {
+                far.look_again(path)?;
+                None
+            }
+            None => hold(&file)?,
+        };
+        match json(&file, far)? {
+            Some(Value::Object(about)) => Ok(Edit { file, about, _held }),
+            Some(_) => Err(damaged!("{}: this describes nothing", file.display())),
+            None => Err(Error::Missing(format!("{}: it is gone", file.display()))),
+        }
+    }
+
+    fn write(&self, far: Far) -> Result<()> {
+        write(&self.file, &self.about, true, far).map(drop)
+    }
+}
+
+/// Write a description. On a disk, this is false if it is there already and may not be replaced.
+fn write(path: &Path, about: &impl serde::Serialize, replaces: bool, far: Far) -> Result<bool> {
+    let text = serde_json::to_vec_pretty(about).unwrap_or_default();
+    match far {
+        Some(far) => far.describe(path, &text).map(|()| true),
+        None => publish(path, &text, replaces),
+    }
 }

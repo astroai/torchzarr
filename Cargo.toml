@@ -26,9 +26,7 @@ bolide-base = { workspace = true }
 bolide-codecs = { workspace = true }
 bolide-far = { workspace = true }
 bolide-gather = { workspace = true }
-crc32c = "0.6.9"
 half = { version = "2.7", features = ["num-traits"] }
-libdeflater = "1.27"
 # Without the part that is not safe Rust.
 lzma-rust2 = { version = "0.27", default-features = false, features = ["encoder", "std", "xz"] }
 num-traits = "0.2"

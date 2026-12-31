@@ -1,6 +1,8 @@
 //! Writes values into the chunks of an array.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
 use std::{fs, io};
@@ -9,12 +11,14 @@ use bolide_base::changing::{self, Changing};
 use bolide_base::publish::Draft;
 use bolide_base::{Error, Result, pool};
 use bolide_codecs::Buffer;
+use bolide_far::{Part, Written};
 
 use crate::array::LONGEST_TEXT;
-use crate::chunk::{Opened, Shards, places};
-use crate::codec::Press;
-use crate::error::{argument, unsupported};
-use crate::{Array, Span};
+use crate::chunk::{Shards, places};
+use crate::codec::{Desk, Press};
+use crate::error::{argument, damaged, unsupported};
+use crate::far::Files;
+use crate::{Array, Span, ahead};
 
 /// So long does a change of a file wait for another one.
 pub const PATIENCE: Duration = Duration::from_secs(60);
@@ -203,7 +207,7 @@ impl Array {
     /// nothing but the value for those that nobody wrote have no file.
     ///
     /// Every file is replaced as a whole. If somebody else changes other values of the same file at the same time, one of
-    /// the two waits, so that nothing gets lost.
+    /// the two waits, so that nothing gets lost. That is only so on a disk: on a server, the last one wins.
     pub fn write(&self, places: &[Along], values: &[u8], threads: usize) -> Result<()> {
         self.write_values(places, Values::Bytes(values), threads).map_err(|error| error.at(self.path().display()))
     }
@@ -263,9 +267,6 @@ impl Write<'_> {
     /// Change all chunks that have a slab on every axis.
     fn all(&self, slabs: &[Vec<Slab>], threads: usize) -> Result<()> {
         let array = self.array;
-        if array.is_far() {
-            return Err(unsupported!("this version does not write to servers"));
-        }
         if array.stored != array.form.size().unwrap_or(1) {
             return Err(unsupported!("a field of records is written together with the others"));
         }
@@ -281,9 +282,8 @@ impl Write<'_> {
         });
         let files: Vec<_> = files.collect();
         let count = files.iter().map(Vec::len).product::<usize>();
-        // The threads share the files, or else the chunks of each.
-        let (threads, inside) = if count < threads && array.shards.is_some() { (1, threads) } else { (threads, 1) };
-        pool::try_run(count, threads, |mut number| {
+        // The chunks of the file with this number.
+        let pieces = |mut number: usize| {
             let mut slabs = vec![&[][..]; files.len()];
             for (slabs, files) in slabs.iter_mut().zip(&files).rev() {
                 *slabs = files[number % files.len()];
@@ -293,101 +293,178 @@ impl Write<'_> {
                 let slabs: Vec<_> = place.iter().zip(&slabs).map(|(&i, slabs)| &slabs[i]).collect();
                 Piece { place: slabs.iter().map(|slab| slab.chunk).collect(), slabs }
             });
-            self.file(&pieces.collect::<Vec<_>>(), inside)
-        })
+            pieces.collect::<Vec<_>>()
+        };
+        if let Some(far) = &array.far {
+            let done = self.to_server(far, count, pieces, threads);
+            // Some files may be there even after an error.
+            far.has_changed();
+            return done;
+        }
+        let (threads, inside) = self.share(threads, count);
+        pool::try_run(count, threads, |number| self.to_disk(&pieces(number), inside))
+    }
+
+    /// How many threads write a file each, and how many do so together. They share the files, or else the chunks of each.
+    fn share(&self, threads: usize, files: usize) -> (usize, usize) {
+        if files < threads && self.array.shards.is_some() { (1, threads) } else { (threads, 1) }
     }
 
     /// Change the file with these chunks, which is one of them if there are no shards.
-    fn file(&self, pieces: &[Piece], threads: usize) -> Result<()> {
-        let array = self.array;
-        let path = array.path_of(&pieces[0].place);
+    fn to_disk(&self, pieces: &[Piece], threads: usize) -> Result<()> {
+        let path = self.array.path_of(&pieces[0].place);
+        let mut file = Buffer::default();
         loop {
             // Nobody else may change it between now and the end. That is so for new values of all places too: whoever has
             // read the old ones would put them back.
             let held = hold(&path)?;
-            let publish = |bytes: Option<&[u8]>| match bytes {
-                Some(bytes) => publish(&path, bytes, held.is_some()),
-                None if held.is_some() => remove(&path),
-                None => Ok(true),
-            };
-            let is_done = match &array.shards {
-                None => Press::with(|press| {
-                    let has_values = self.pack(&pieces[0], held.is_some(), press)?;
-                    publish(has_values.then(|| press.file.bytes()))
-                }),
-                Some(shards) => {
-                    let mut shard = Buffer::default();
-                    let has_values = self.shard(shards, pieces, held.is_some(), threads, &mut shard)?;
-                    publish(has_values.then(|| shard.bytes()))
-                }
+            let old =
+                held.as_ref().filter(|_| self.needs_old(pieces)).map(|held| self.read(held, &path)).transpose()?;
+            let is_done = match (self.make(pieces, old.as_deref(), threads, &mut file)?, &held) {
+                (true, held) => publish(&path, file.bytes(), held.is_some())?,
+                (false, Some(_)) => remove(&path)?,
+                (false, None) => true,
             };
             // If somebody has made the file meanwhile, its other values have to stay.
-            if is_done? {
+            if is_done {
                 return Ok(());
             }
         }
     }
 
-    /// Put a shard together from the chunks that change and those that stay as they are. It has nothing if this is false.
+    /// Change so many files on a server, of which some are on their way at the same time. Nobody there can keep others away
+    /// from a file.
+    fn to_server<'a>(
+        &self,
+        far: &Files,
+        count: usize,
+        pieces: impl Fn(usize) -> Vec<Piece<'a>>,
+        threads: usize,
+    ) -> Result<()> {
+        let window = ahead::window(self.bytes_of_file());
+        let mut on_their_way = Vec::new();
+        for first in (0..count).step_by(window) {
+            let files: Vec<_> = (first..count.min(first + window)).map(&pieces).collect();
+            let path = |pieces: &[Piece]| self.array.path_of(&pieces[0].place);
+            let changing = files.iter().filter(|pieces| self.needs_old(pieces));
+            let wanted = changing.map(|pieces| far.wanted(&path(pieces), Part::Whole(self.most_bytes())));
+            let mut asked = far.ask(&wanted.collect::<Vec<_>>())?.into_iter();
+            let files = files.into_iter().map(|pieces| {
+                let asked = if self.needs_old(&pieces) { asked.next() } else { None };
+                (pieces, asked)
+            });
+            let (threads, inside) = self.share(threads, files.len());
+            let made = pool::map_each(files.collect(), threads, |(pieces, asked)| {
+                let (path, mut file) = (path(&pieces), Buffer::default());
+                let old = asked.map(|asked| asked.wait()).transpose().map_err(|error| error.at(path.display()))?;
+                let has_values =
+                    self.make(&pieces, old.flatten().as_ref().map(bolide_far::Piece::get), inside, &mut file)?;
+                Ok::<_, Error>((path, has_values.then(|| file.bytes().to_vec())))
+            })?;
+            on_their_way.drain(..).try_for_each(Written::wait)?;
+            let (full, empty): (Vec<_>, Vec<_>) = made.into_iter().partition(|(_, bytes)| bytes.is_some());
+            let full = full.into_iter().filter_map(|(path, bytes)| Some((path, bytes?)));
+            on_their_way = far.put(full.collect())?;
+            far.delete(empty.into_iter().map(|(path, _)| path))?;
+        }
+        on_their_way.into_iter().try_for_each(Written::wait)
+    }
+
+    /// Whether some of what a file had stays there.
+    fn needs_old(&self, pieces: &[Piece]) -> bool {
+        // How many chunks of the array are in the same file as this one.
+        let beside = |shards: &Shards| -> usize {
+            let axes = pieces[0].place.iter().zip(shards.counts()).zip(self.array.grid());
+            axes.map(|((place, count), chunks)| (chunks - place / count * count).min(*count)).product()
+        };
+        !pieces.iter().all(Piece::is_covered) || pieces.len() < self.array.shards.as_deref().map_or(1, beside)
+    }
+
+    /// The bytes that the values of one file have.
+    fn bytes_of_file(&self) -> usize {
+        let chunks = self.array.shards.as_ref().map_or(1, |shards| shards.counts().iter().product());
+        self.array.stored * self.array.chunks.iter().product::<usize>() * chunks
+    }
+
+    /// No file that is right has more bytes than this.
+    fn most_bytes(&self) -> u64 {
+        match &self.array.shards {
+            Some(shards) => shards.sharding.most_bytes(self.bytes_of_file()) as u64,
+            None => self.array.most_bytes() as u64,
+        }
+    }
+
+    /// All of a file that nobody else changes.
+    fn read(&self, held: &Changing, path: &Path) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        let most = self.most_bytes();
+        let read = (&**held).take(most.saturating_add(1)).read_to_end(&mut bytes);
+        read.map_err(|error| Error::io(path, &error))?;
+        match bytes.len() as u64 > most {
+            true => Err(damaged!("{}: this file is too long", path.display())),
+            false => Ok(bytes),
+        }
+    }
+
+    /// Put a file together from what it had, if that matters, and the new values of these chunks. If it has nothing but the
+    /// value for chunks that nobody wrote, there should be no file, and this is false.
+    fn make(&self, pieces: &[Piece], old: Option<&[u8]>, threads: usize, out: &mut Buffer) -> Result<bool> {
+        let made = match &self.array.shards {
+            None => Press::with(|press| self.pack(&pieces[0], old, press, out)),
+            Some(shards) => self.shard(shards, pieces, old, threads, out),
+        };
+        made.map_err(|error| error.at(self.array.path_of(&pieces[0].place).display()))
+    }
+
+    /// The same for a shard. The chunks that nobody changes stay as they are.
     fn shard(
         &self,
         shards: &Shards,
         pieces: &[Piece],
-        is_there: bool,
+        old: Option<&[u8]>,
         threads: usize,
         out: &mut Buffer,
     ) -> Result<bool> {
-        let array = self.array;
-        let (place, _) = shards.split(&pieces[0].place);
         let count = shards.counts().iter().product::<usize>();
         if count > MOST_IN_SHARD {
             return Err(argument!("{count} chunks are too many for one shard. Smaller shards help"));
         }
-        let mut chunks: Vec<Option<Vec<u8>>> = vec![None; count];
-        if is_there {
-            let opened = Opened::default();
-            let mut staying = vec![true; chunks.len()];
-            pieces.iter().for_each(|piece| staying[shards.split(&piece.place).1] = false);
-            for (inside, i) in places(shards.counts().to_vec()).zip(0..).filter(|(_, i)| staying[*i]) {
-                let place = place.iter().zip(shards.counts()).zip(inside);
-                let place: Vec<_> = place.map(|((place, count), inside)| place * count + inside).collect();
-                // What is behind the ends of the array is of no use.
-                if place.iter().zip(array.grid()).all(|(place, count)| *place < count)
-                    && let Some(chunk) = array.chunk(&place, &opened)?
-                {
-                    let mut bytes = vec![0; chunk.size() as usize];
-                    chunk.read_at(&mut bytes, 0)?;
-                    chunk.check()?;
-                    chunks[i] = Some(bytes);
-                }
+        let old = old.map(|old| shards.sharding.apart(old, count)).transpose()?;
+        let mut chunks: Vec<_> = match &old {
+            Some(old) => old.iter().map(|chunk| chunk.map(Cow::Borrowed)).collect(),
+            None => vec![None; count],
+        };
+        // What is behind the ends of the array is of no use.
+        let (first, _) = shards.split(&pieces[0].place);
+        for (inside, chunk) in places(shards.counts().to_vec()).zip(&mut chunks).filter(|(_, chunk)| chunk.is_some()) {
+            let place = first.iter().zip(shards.counts()).zip(inside).map(|((first, count), i)| first * count + i);
+            if !place.zip(self.array.grid()).all(|(place, count)| place < count) {
+                *chunk = None;
             }
         }
+        let number = |piece: &Piece| shards.split(&piece.place).1;
         let packed = pool::map_each(pieces.iter().collect(), threads, |piece: &Piece| {
-            Press::with(|press| {
-                let has_values = self.pack(piece, is_there, press)?;
-                Ok::<_, Error>(has_values.then(|| press.file.bytes().to_vec()))
-            })
+            let (old, mut out) = (chunks[number(piece)].as_deref(), Buffer::default());
+            let has_values = Press::with(|press| self.pack(piece, old, press, &mut out))?;
+            Ok::<_, Error>(has_values.then(|| Cow::Owned(out.bytes().to_vec())))
         })?;
         for (piece, packed) in pieces.iter().zip(packed) {
-            chunks[shards.split(&piece.place).1] = packed;
+            chunks[number(piece)] = packed;
         }
-        shards.sharding.join(&chunks, out)?;
+        let size = shards.sharding.join(&chunks, out)?;
+        out.sized(size)?;
         Ok(chunks.iter().any(Option::is_some))
     }
 
-    /// Make the bytes that a chunk has in its file, in the memory of the press for that. If all values are the one of
-    /// chunks that nobody wrote, there are none, and this is false.
-    fn pack(&self, piece: &Piece, is_there: bool, press: &mut Press) -> Result<bool> {
+    /// The same for a chunk, which is all of its file if there are no shards.
+    fn pack(&self, piece: &Piece, old: Option<&[u8]>, press: &mut Press, out: &mut Buffer) -> Result<bool> {
         let array = self.array;
         let count = array.chunks.iter().product::<usize>();
-        let is_there = is_there && !piece.is_covered();
+        let old = old.filter(|_| !piece.is_covered());
         let bytes = match self.values {
             Values::Bytes(bytes) => bytes,
             Values::AnyLength(values) => {
-                let old = match is_there {
-                    true => array.read_chunk_of_text(&piece.place, &Opened::default())?.unwrap_or_default(),
-                    false => Vec::new(),
-                };
+                let old = old.map(|old| array.texts_in(old, &mut press.values)).transpose()?.unwrap_or_default();
                 // Each one takes at least the four bytes of its length.
                 if count > LONGEST_TEXT / 4 {
                     return Err(argument!("a chunk of {count} texts is too much. Smaller chunks help"));
@@ -405,43 +482,41 @@ impl Write<'_> {
                     chunk[to..to + count].iter_mut().zip(values).for_each(|(out, value)| *out = value);
                 });
                 let has_values = chunk.iter().any(|value| *value != self.fill);
-                return if has_values { self.encode(&bytes_of(&chunk)?, press) } else { Ok(false) };
+                return if has_values { self.encode(&bytes_of(&chunk)?, press, out) } else { Ok(false) };
             }
         };
         let size = array.stored;
         let direct = piece.direct(&self.shape, &array.chunks).filter(|_| !array.form.has_swapped());
         if let Some(from) = direct {
             let chunk = &bytes[from * size..][..count * size];
-            return if is_same(chunk, &self.fill) { Ok(false) } else { self.encode(chunk, press) };
+            return if is_same(chunk, &self.fill) { Ok(false) } else { self.encode(chunk, press, out) };
         }
         let mut room = std::mem::take(&mut press.values);
         let chunk = room.sized(count * size)?;
         // Of a chunk at the end of an axis, a part is behind that.
-        let spans = piece.place.iter().zip(&array.chunks).zip(&array.shape).map(|((place, &chunk), length)| {
-            let start = place * chunk;
-            Span { start, count: chunk.min(length - start), step: 1 }
-        });
-        let spans: Vec<_> = spans.collect();
-        let inside: Vec<_> = spans.iter().map(|span| span.count).collect();
+        let axes = piece.place.iter().zip(&array.chunks).zip(&array.shape);
+        let inside: Vec<_> = axes.map(|((place, &chunk), length)| chunk.min(length - place * chunk)).collect();
         let is_whole = inside == array.chunks;
-        if !is_whole || !is_there && !piece.is_covered() {
+        if !is_whole || old.is_none() && !piece.is_covered() {
             chunk.chunks_exact_mut(size).for_each(|value| value.copy_from_slice(&self.fill));
         }
-        if is_there && is_whole {
-            array.read(&spans, chunk, 1)?;
-        } else if is_there {
-            let mut old = vec![0; inside.iter().product::<usize>() * size];
-            array.read(&spans, &mut old, 1)?;
-            let slabs = inside.iter().map(|&count| Slab {
-                chunk: 0,
-                runs: vec![Run { from: 0, to: 0, count }],
-                is_covered: true,
-            });
-            let slabs: Vec<_> = slabs.collect();
-            let all = Piece { place: Vec::new(), slabs: slabs.iter().collect() };
-            all.each(&inside, &array.chunks, |from, to, count| {
-                chunk[to * size..][..count * size].copy_from_slice(&old[from * size..][..count * size]);
-            });
+        match old {
+            Some(old) if is_whole => self.unpack(old, chunk)?,
+            Some(old) => {
+                let mut values = vec![0; count * size];
+                self.unpack(old, &mut values)?;
+                let slabs = inside.iter().map(|&count| Slab {
+                    chunk: 0,
+                    runs: vec![Run { from: 0, to: 0, count }],
+                    is_covered: true,
+                });
+                let slabs: Vec<_> = slabs.collect();
+                let all = Piece { place: Vec::new(), slabs: slabs.iter().collect() };
+                all.each(&array.chunks, &array.chunks, |from, to, count| {
+                    chunk[to * size..][..count * size].copy_from_slice(&values[from * size..][..count * size]);
+                });
+            }
+            None => {}
         }
         piece.each(&self.shape, &array.chunks, |from, to, count| {
             chunk[to * size..][..count * size].copy_from_slice(&bytes[from * size..][..count * size]);
@@ -449,17 +524,27 @@ impl Write<'_> {
         let has_values = !is_same(chunk, &self.fill);
         if has_values {
             array.form.swap(chunk);
-            self.encode(chunk, press)?;
+            self.encode(chunk, press, out)?;
         }
         press.values = room;
         Ok(has_values)
     }
 
-    fn encode(&self, chunk: &[u8], press: &mut Press) -> Result<bool> {
-        let mut file = std::mem::take(&mut press.file);
-        let size = self.array.codecs.encode(press, chunk, &self.array.chunks, &mut file)?;
-        file.sized(size)?;
-        press.file = file;
+    /// The values that a chunk with these bytes has, in the order of this computer.
+    fn unpack(&self, packed: &[u8], values: &mut [u8]) -> Result<()> {
+        let array = self.array;
+        let packed = array.codecs.checked(packed)?;
+        let size = Desk::with(|desk| array.codecs.decode(desk, packed, &array.chunks, values))?;
+        if size != values.len() {
+            return Err(damaged!("a chunk has {size} bytes, and should have {}", values.len()));
+        }
+        array.form.swap(values);
+        Ok(())
+    }
+
+    fn encode(&self, chunk: &[u8], press: &mut Press, out: &mut Buffer) -> Result<bool> {
+        let size = self.array.codecs.encode(press, chunk, &self.array.chunks, out)?;
+        out.sized(size)?;
         Ok(true)
     }
 }

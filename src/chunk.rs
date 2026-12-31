@@ -24,6 +24,7 @@ use crate::check;
 use crate::codec::{Desk, Press};
 use crate::codecs::Codecs;
 use crate::error::{damaged, unsupported};
+use crate::far::Files;
 use crate::form::Form;
 use crate::kind::Kind;
 
@@ -64,12 +65,13 @@ pub struct Table {
 }
 
 /// What one read has open.
-#[derive(Default)]
 pub struct Opened {
     /// By the numbers of the shards.
     shards: Lock<HashMap<usize, Option<Arc<Shard>>>>,
     /// The chunks that it needs from a server.
     pub ahead: Option<Ahead>,
+    /// That of the files on a server when this began.
+    pub version: Version,
 }
 
 pub struct Shard {
@@ -87,11 +89,10 @@ pub struct Chunk {
 enum Home {
     Disk(Arc<Disk>),
     /// It has come from a server, where its file has this path.
-    Memory(Piece, PathBuf),
+    Memory(Piece, PathBuf, Version),
 }
 
-/// The version of all files on servers, because they do not have any.
-pub const FAR: Version = Version { device: 0, inode: 0, size: 0, modified_ns: 0, changed_ns: 0 };
+const NO_VERSION: Version = Version { device: 0, inode: 0, size: 0, modified_ns: 0, changed_ns: 0 };
 
 /// The bytes that a table has for each chunk.
 const PLACE: usize = 16;
@@ -182,31 +183,40 @@ impl Sharding {
         }))
     }
 
-    /// Take a whole shard of this shape apart, and say how many bytes its values have.
-    pub fn decode(&self, bytes: &[u8], whole: &[usize], out: &mut [u8]) -> Result<usize> {
-        let (size, count) = (self.fill.len(), self.counts(whole)?.iter().product());
+    /// The bytes of each of the `count` chunks in the file of a shard, or nothing for those that nobody wrote.
+    pub fn apart<'a>(&self, bytes: &'a [u8], count: usize) -> Result<Vec<Option<&'a [u8]>>> {
         let table_bytes = self.table_bytes(count);
         let table = match self.starts_with_table {
             true => bytes.get(..table_bytes),
             false => bytes.len().checked_sub(table_bytes).and_then(|start| bytes.get(start..)),
         };
         let table = table.ok_or_else(|| damaged!("a shard with {count} chunks has only {} bytes", bytes.len()))?;
-        let table = self.table(table)?;
-        let mut values = vec![0; self.chunk.iter().product::<usize>() * size];
-        for (block, &[start, length]) in self.blocks(whole, true)?.zip(&table) {
+        let chunk = |[start, length]: [u64; 2]| {
             if [start, length] == NOBODY {
-                values.chunks_mut(size).for_each(|value| value.copy_from_slice(&self.fill));
-            } else {
-                let range = start.checked_add(length).map(|end| start as usize..end as usize);
-                let packed = range.and_then(|range| bytes.get(range));
-                let packed =
-                    packed.ok_or_else(|| damaged!("{length} bytes from byte {start} on are not in a shard"))?;
+                return Ok(None);
+            }
+            let range = start.checked_add(length).map(|end| start as usize..end as usize);
+            let chunk = range.and_then(|range| bytes.get(range));
+            chunk.map(Some).ok_or_else(|| damaged!("{length} bytes from byte {start} on are not in a shard"))
+        };
+        self.table(table)?.into_iter().map(chunk).collect()
+    }
+
+    /// Take a whole shard of this shape apart, and say how many bytes its values have.
+    pub fn decode(&self, bytes: &[u8], whole: &[usize], out: &mut [u8]) -> Result<usize> {
+        let size = self.fill.len();
+        let chunks = self.apart(bytes, self.counts(whole)?.iter().product())?;
+        let mut values = vec![0; self.chunk.iter().product::<usize>() * size];
+        for (block, packed) in self.blocks(whole, true)?.zip(chunks) {
+            if let Some(packed) = packed {
                 let packed = self.codecs.checked(packed)?;
                 let found = Desk::with(|desk| self.codecs.decode(desk, packed, &self.chunk, &mut values))?;
                 if found != values.len() {
                     return Err(damaged!("a chunk has {found} bytes, and should have {}", values.len()));
                 }
                 self.form.swap(&mut values);
+            } else {
+                values.chunks_mut(size).for_each(|value| value.copy_from_slice(&self.fill));
             }
             scatter(&values, 0, &block, Encoding::Plain { size, swapped: None }, out)?;
         }
@@ -348,20 +358,27 @@ impl Shards {
     }
 
     /// A shard on a server, if its table is known.
-    pub fn known(&self, number: usize) -> Option<Shard> {
-        let table = self.tables.get(number)?;
+    pub fn known(&self, number: usize, version: Version) -> Option<Shard> {
+        let table = self.tables.get(number).filter(|table| table.version == version)?;
         Some(Shard { file: None, table })
     }
 
     /// A shard on a server that has sent its table.
-    pub fn received(&self, number: usize, table: &[u8]) -> Result<Shard> {
-        let table = Arc::new(self.table(table, FAR)?);
+    pub fn received(&self, number: usize, table: &[u8], version: Version) -> Result<Shard> {
+        let table = Arc::new(self.table(table, version)?);
         self.keep(number, &table);
         Ok(Shard { file: None, table })
     }
 }
 
 impl Opened {
+    /// For a read that begins now. `far` has the files if they are on a server.
+    pub fn new(far: Option<&Files>) -> Opened {
+        // That of a file on a disk comes with the file.
+        let version = far.map_or(NO_VERSION, Files::version);
+        Opened { shards: Lock::default(), ahead: None, version }
+    }
+
     /// The shard with this number. `open` opens it, if this has not happened yet.
     pub fn shard(&self, number: usize, open: impl FnOnce() -> Result<Option<Shard>>) -> Result<Option<Arc<Shard>>> {
         if let Some(shard) = self.shards.lock().get(&number) {
@@ -420,8 +437,8 @@ impl Chunk {
         Ok(open(path)?.map(chunk))
     }
 
-    pub fn from_afar(bytes: Piece, path: PathBuf) -> Chunk {
-        Chunk { range: 0..bytes.get().len() as u64, home: Home::Memory(bytes, path) }
+    pub fn from_afar(bytes: Piece, path: PathBuf, version: Version) -> Chunk {
+        Chunk { range: 0..bytes.get().len() as u64, home: Home::Memory(bytes, path, version) }
     }
 
     /// The file that it is in, if that is on a disk.
@@ -436,7 +453,7 @@ impl Chunk {
     pub fn bytes(&self) -> Option<&[u8]> {
         match &self.home {
             Home::Disk(_) => None,
-            Home::Memory(bytes, _) => Some(bytes.get()),
+            Home::Memory(bytes, ..) => Some(bytes.get()),
         }
     }
 
@@ -444,19 +461,22 @@ impl Chunk {
     pub fn origin(&self) -> Arc<dyn Origin> {
         match &self.home {
             Home::Disk(file) => file.clone(),
-            Home::Memory(bytes, _) => Arc::new(Bytes(Arc::new(bytes.clone()))),
+            Home::Memory(bytes, ..) => Arc::new(Bytes(Arc::new(bytes.clone()))),
         }
     }
 
     pub fn path(&self) -> &Path {
         match &self.home {
             Home::Disk(file) => file.file().path(),
-            Home::Memory(_, path) => path,
+            Home::Memory(_, path, _) => path,
         }
     }
 
     pub fn version(&self) -> Version {
-        self.disk().map_or(FAR, |file| file.file().opened())
+        match &self.home {
+            Home::Disk(file) => file.file().opened(),
+            Home::Memory(.., version) => *version,
+        }
     }
 
     /// Whether no change of its file can go unnoticed. On a server, nobody would notice any.
@@ -468,7 +488,7 @@ impl Chunk {
     pub fn piece(self) -> Option<Piece> {
         match self.home {
             Home::Disk(_) => None,
-            Home::Memory(bytes, _) => Some(bytes),
+            Home::Memory(bytes, ..) => Some(bytes),
         }
     }
 
@@ -484,7 +504,7 @@ impl Chunk {
     pub fn read_at(&self, out: &mut [u8], at: u64) -> Result<()> {
         match &self.home {
             Home::Disk(file) => file.read_at(out, self.range.start + at),
-            Home::Memory(bytes, _) => {
+            Home::Memory(bytes, ..) => {
                 let from = usize::try_from(at).ok().and_then(|at| bytes.get().get(at..));
                 let from = from.and_then(|rest| rest.get(..out.len()));
                 out.copy_from_slice(from.ok_or_else(|| damaged!("a chunk has only {} bytes", self.size()))?);

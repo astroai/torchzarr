@@ -500,8 +500,6 @@ def test_only_who_asks_for_it_can_change_something(tmp_path):
     assert pickle.loads(pickle.dumps(group["x"]))[:].tolist() == [5, 2, 3]
     with pytest.raises(ValueError, match="the mode is"):
         torchzarr.open(tmp_path / "g", mode="w")
-    with pytest.raises(NotImplementedError, match="does not write to servers"):
-        torchzarr.open("memory://x", mode="r+")
 
 
 @pytest.mark.parametrize("version", [2, 3])

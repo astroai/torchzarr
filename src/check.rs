@@ -1,7 +1,7 @@
 //! Checksums of chunks.
 
 use bolide_base::Result;
-use bolide_codecs::fletcher32;
+use bolide_codecs::{adler32, crc32, crc32c, fletcher32};
 use serde_json::Value;
 
 use crate::error::damaged;
@@ -77,13 +77,9 @@ impl Check {
 
     fn sum(&self, bytes: &[u8]) -> u32 {
         match &self.sum {
-            Sum::Crc32c => crc32c::crc32c(bytes),
-            Sum::Crc32 => libdeflater::crc32(bytes),
-            Sum::Adler32 => {
-                let mut sum = libdeflater::Adler32::new();
-                sum.update(bytes);
-                sum.sum()
-            }
+            Sum::Crc32c => crc32c(bytes),
+            Sum::Crc32 => crc32(bytes),
+            Sum::Adler32 => adler32(bytes),
             // HDF5 has the words of its chunks the other way around, and numcodecs does the same.
             Sum::Fletcher32 => fletcher32(bytes),
             Sum::Lookup3(first, before) if before.is_empty() => lookup3(bytes, *first),
