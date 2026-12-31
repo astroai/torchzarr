@@ -143,19 +143,14 @@ impl Kind {
                     letters.resize(size, 0);
                     Ok(letters)
                 }
-                _ if self == Kind::Blobs
-                    && let Some(bytes) = bytes_of(value) =>
-                {
-                    Ok(bytes)
-                }
-                _ if self == Kind::Bytes(size)
-                    && let Some(mut bytes) = bytes_of(value)
-                    && bytes.len() <= size =>
-                {
-                    bytes.resize(size, 0);
-                    Ok(bytes)
-                }
-                _ => Err(unsupported!("empty text is {value}")),
+                _ => match (self, bytes_of(value)) {
+                    (Kind::Blobs, Some(bytes)) => Ok(bytes),
+                    (Kind::Bytes(_), Some(mut bytes)) if bytes.len() <= size => {
+                        bytes.resize(size, 0);
+                        Ok(bytes)
+                    }
+                    _ => Err(unsupported!("empty text is {value}")),
+                },
             };
         };
         if value.is_null() {
