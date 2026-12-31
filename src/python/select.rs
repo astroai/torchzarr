@@ -6,7 +6,7 @@ use pyo3::exceptions::{PyIndexError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyEllipsis, PyInt, PyList, PySlice, PyTuple};
 
-use crate::Span;
+use crate::{Along, Span};
 
 /// More rows than this are too many to have a number each.
 const MOST_ROWS: usize = 1 << 28;
@@ -112,6 +112,16 @@ impl Selection {
             rows = rows.iter().flat_map(|row| places.iter().map(move |place| row * len as u64 + place)).collect();
         }
         Ok((axes, rows, &self.spans[axes..]))
+    }
+
+    /// The same for a write.
+    pub fn along(&self) -> Vec<Along> {
+        let axes = self.spans.iter().enumerate();
+        let along = |(axis, &span)| match &self.list {
+            Some((listed, places)) if *listed == axis => Along::List(places.clone()),
+            _ => Along::Span(span),
+        };
+        axes.map(along).collect()
     }
 
     /// All places on an axis.

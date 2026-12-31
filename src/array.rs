@@ -21,7 +21,7 @@ use crate::kind::Kind;
 use crate::read::Span;
 
 /// Neither more bytes nor more pieces of text than these are the names of something.
-const LONGEST_TEXT: usize = 1 << 26;
+pub const LONGEST_TEXT: usize = 1 << 26;
 const MOST_TEXTS: usize = 1 << 23;
 
 #[derive(Clone, Debug)]
@@ -35,6 +35,7 @@ pub struct Array {
     pub attributes: Map,
     /// The shape of every chunk. Those at the ends of the axes reach over them.
     pub(crate) chunks: Vec<usize>,
+    pub(crate) is_version_2: bool,
     /// If files have many chunks each.
     pub(crate) shards: Option<Arc<Shards>>,
     /// What stands in front of the numbers of a chunk in the name of its file, and between them.
@@ -80,6 +81,7 @@ impl Array {
             dimensions: dimensions.map(|names| texts(names)).unwrap_or_default(),
             attributes,
             chunks: lengths(about.get("chunks"))?,
+            is_version_2: true,
             shards: None,
             prefix: "",
             separator: match about.get("dimension_separator").and_then(Value::as_str) {
@@ -141,6 +143,7 @@ impl Array {
             dimensions: names.map(|names| texts(names)).unwrap_or_default(),
             attributes: about.get("attributes").and_then(Value::as_object).cloned().unwrap_or_default(),
             chunks,
+            is_version_2: false,
             shards,
             prefix,
             separator,
@@ -194,6 +197,18 @@ impl Array {
         })
     }
 
+    /// The same for a description with another shape.
+    pub(crate) fn with_shape(&self, shape: &[usize]) -> Result<Array> {
+        let shards = self.shards.as_ref().map(|shards| {
+            let whole: Vec<_> = shards.counts().iter().zip(&self.chunks).map(|(count, chunk)| count * chunk).collect();
+            Shards::new(shards.sharding.clone(), shape, &whole).map(Arc::new)
+        });
+        let array = Array { shape: shape.to_vec(), shards: shards.transpose()?, kept: Arc::default(), ..self.clone() };
+        // It is in the order of the file already.
+        let fill = array.fill.clone();
+        Ok(Array { fill, ..array.checked()? })
+    }
+
     pub(crate) fn in_store(self, far: Option<&Arc<Files>>) -> Array {
         Array { far: far.cloned(), ..self }
     }
@@ -229,9 +244,14 @@ impl Array {
     /// The bytes of the number that chunks have which nobody wrote, if the file names one. Often it also stands for a
     /// number that is missing.
     pub fn fill(&self) -> Option<Vec<u8>> {
+        self.has_fill.then(|| self.native_fill())
+    }
+
+    /// The same, or zeros.
+    pub(crate) fn native_fill(&self) -> Vec<u8> {
         let mut fill = self.fill.clone();
         self.form.swap(&mut fill);
-        self.has_fill.then_some(fill)
+        fill
     }
 
     /// The type of the numbers. Text has none.
@@ -254,7 +274,7 @@ impl Array {
     }
 
     /// How many chunks there are along each axis.
-    fn grid(&self) -> impl Iterator<Item = usize> {
+    pub(crate) fn grid(&self) -> impl Iterator<Item = usize> {
         let axes = self.shape.iter().zip(&self.chunks);
         axes.map(|(length, chunk)| length.div_ceil(*chunk))
     }
@@ -403,7 +423,7 @@ impl Array {
         Ok(values)
     }
 
-    fn read_chunk_of_text(&self, place: &[usize], opened: &Opened) -> Result<Option<Vec<Vec<u8>>>> {
+    pub(crate) fn read_chunk_of_text(&self, place: &[usize], opened: &Opened) -> Result<Option<Vec<Vec<u8>>>> {
         let mut tries = 0;
         let read = |rooms: &mut [Room]| {
             if tries > 0 {

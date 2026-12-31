@@ -54,7 +54,12 @@ class Dataset:
     def dimensions(self) -> list[str]:
         """The names of the axes, if the file has them."""
     @property
-    def attributes(self) -> dict[str, Any]: ...
+    def attributes(self) -> dict[str, Any]:
+        """What somebody says about the array. Set it to replace all of them, with an array that is open for changes."""
+    @attributes.setter
+    def attributes(self, attributes: dict[str, Any]) -> None: ...
+    def update_attributes(self, attributes: dict[str, Any]) -> None:
+        """Add attributes, or replace those that have the same names."""
     @property
     def fill_value(self) -> Any:
         """The value where nobody wrote anything, which often stands for "no value" as well. It is not applied."""
@@ -82,7 +87,15 @@ class Dataset:
         threads: int | None = None,
     ) -> Any:
         """Many boxes of the same size as one tensor with a new first axis. `starts` has a row for each."""
+    def write(self, index: Index, values: Any, *, threads: int | None = None) -> None:
+        """What `array[index] = values` does, with at most so many threads."""
+    def append(self, values: Any, axis: int = 0, *, threads: int | None = None) -> None:
+        """Make the array longer along an axis, and write these values there. Others who append wait for each other."""
+    def resize(self, shape: int | Sequence[int]) -> None:
+        """Give the array another shape with as many axes. What is not inside of it any more is gone."""
     def __getitem__(self, key: Index) -> Any: ...
+    def __setitem__(self, key: Index, values: Any) -> None:
+        """Write a tensor of the shape and the type of this part, or a single number for all of it."""
     def __len__(self) -> int: ...
 
 class Group:
@@ -92,6 +105,10 @@ class Group:
     def path(self) -> pathlib.Path | str: ...
     @property
     def attributes(self) -> dict[str, Any]: ...
+    @attributes.setter
+    def attributes(self, attributes: dict[str, Any]) -> None: ...
+    def update_attributes(self, attributes: dict[str, Any]) -> None:
+        """Add attributes, or replace those that have the same names."""
     @property
     def arrays(self) -> list[str]:
         """The names of the arrays in this group."""
@@ -109,11 +126,81 @@ class Group:
         threads: int | None = None,
     ) -> dict[str, Any]:
         """The same part of several arrays at once."""
+    def create_group(self, name: str, *, attributes: dict[str, Any] | None = None, overwrite: bool = False) -> Group:
+        """Make a new group in this one, and those in front of the last part of the name as well."""
+    def create_array(
+        self,
+        name: str,
+        data: Any = None,
+        *,
+        shape: int | Sequence[int] | None = None,
+        dtype: Any = None,
+        chunks: int | Sequence[int | None] | None = None,
+        shards: int | Sequence[int | None] | None = None,
+        codecs: Any = None,
+        fill_value: Any = None,
+        order: Literal["C", "F"] = "C",
+        separator: Literal["/", "."] | None = None,
+        dimensions: Sequence[str | None] | None = None,
+        attributes: dict[str, Any] | None = None,
+        overwrite: bool = False,
+        threads: int | None = None,
+    ) -> Dataset:
+        """Make a new array in this group, from a tensor or anything else with numbers or text, or from a `shape` and a `dtype`.
+
+        Args:
+            data: the values, or None for an array that has none yet. A dict with a tensor for each field makes records.
+            dtype: a name such as "float32", "datetime64[ns]", "str" or "bytes", or a type of PyTorch or NumPy.
+            chunks: the shape of the parts that are compressed on their own, or a single number for all axes.
+            shards: the shape of what one file has, if that is several chunks.
+            codecs: what happens to every chunk, one after the other: names such as "blosc", dicts as in the files, or codecs
+                of zarr-python and numcodecs. It is "zstd" if nobody says anything, and nothing for an empty list.
+            fill_value: what the places have where nobody has written anything.
+            order: "C", or "F" for chunks whose first axis is the quickest.
+            separator: "/" or ".", which stands between the numbers in the names of the files.
+            dimensions: the names of the axes.
+            overwrite: whether to remove whatever has this name.
+        """
+    def consolidate(self) -> None:
+        """Write the descriptions of all that is in this group into its own one, so that readers have to ask only once."""
     def __getitem__(self, path: str) -> Any: ...
+    def __delitem__(self, path: str) -> None:
+        """Remove an array or a group with all that is in it."""
     def __contains__(self, path: str) -> bool: ...
     def __iter__(self) -> Iterator[str]: ...
 
-def open(source: Source, library: Library = "torch", device: Any = None) -> Any:
-    """A `Group`, or a `Dataset` if there is an array."""
+def open(source: Source, library: Library = "torch", device: Any = None, mode: Literal["r", "r+"] = "r") -> Any:
+    """A `Group`, or a `Dataset` if there is an array. With the mode "r+", it can also be changed."""
+
+def create(
+    path: str | pathlib.Path,
+    library: Library = "torch",
+    device: Any = None,
+    *,
+    attributes: dict[str, Any] | None = None,
+    version: Literal[2, 3] = 3,
+    overwrite: bool = False,
+) -> Group:
+    """Make a new group on a disk. With `overwrite`, a group or an array that is there is removed first."""
+
+def create_array(
+    path: str | pathlib.Path,
+    data: Any = None,
+    *,
+    shape: int | Sequence[int] | None = None,
+    dtype: Any = None,
+    chunks: int | Sequence[int | None] | None = None,
+    shards: int | Sequence[int | None] | None = None,
+    codecs: Any = None,
+    fill_value: Any = None,
+    order: Literal["C", "F"] = "C",
+    separator: Literal["/", "."] | None = None,
+    dimensions: Sequence[str | None] | None = None,
+    attributes: dict[str, Any] | None = None,
+    version: Literal[2, 3] = 3,
+    overwrite: bool = False,
+    threads: int | None = None,
+) -> Dataset:
+    """Make a new array on a disk that is in no group, and otherwise as `Group.create_array` does."""
 
 def keep_unpacked(bytes: int) -> None: ...

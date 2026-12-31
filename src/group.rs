@@ -61,6 +61,7 @@ impl Node {
 pub struct Group {
     path: PathBuf,
     attributes: Map,
+    version: u8,
     /// The store that has it, if it is not on a disk.
     far: Option<Arc<Files>>,
     /// The arrays that somebody has opened, in this group and in those that come from it.
@@ -121,7 +122,7 @@ impl Arrays {
 
 /// The files that somebody has read to know what an array is.
 #[derive(Default)]
-struct Seen {
+pub struct Seen {
     files: Vec<Described>,
     /// Whether one is so young that another change of it could go unnoticed.
     is_young: bool,
@@ -152,6 +153,7 @@ impl Group {
     /// The group at a path, if there is one.
     fn find(path: &Path, far: Option<&Arc<Files>>) -> Result<Option<Group>> {
         let read = |name| read(&path.join(name), far);
+        let mut version = 3;
         let attributes = match read("zarr.json")? {
             Some(bytes) => {
                 // The description can hold those of everything in the group once more. They are not even looked at.
@@ -164,12 +166,16 @@ impl Group {
                 }
                 field("attributes").transpose().map_err(explain)?
             }
-            None if is_there(&path.join(".zgroup"), far)? => json(&path.join(".zattrs"), far)?,
+            None if is_there(&path.join(".zgroup"), far)? => {
+                version = 2;
+                json(&path.join(".zattrs"), far)?
+            }
             None => return Ok(None),
         };
         Ok(Some(Group {
             path: path.to_owned(),
             attributes: map(attributes),
+            version,
             far: far.cloned(),
             arrays: Arc::default(),
         }))
@@ -186,6 +192,11 @@ impl Group {
 
     pub fn attributes(&self) -> &Map {
         &self.attributes
+    }
+
+    /// The version of Zarr.
+    pub fn version(&self) -> u8 {
+        self.version
     }
 
     /// Whether a server has it, and not a disk.
@@ -286,7 +297,7 @@ impl Group {
     }
 
     /// The path of something in this group. A name in a file could lead out of it.
-    fn inside(&self, name: &str) -> Result<PathBuf> {
+    pub(crate) fn inside(&self, name: &str) -> Result<PathBuf> {
         let is_inside = Path::new(name).components().all(|part| matches!(part, Component::Normal(_)));
         if name.is_empty() || !is_inside {
             return Err(damaged!("{}: {name:?} is not in this group", self.path.display()));
@@ -296,7 +307,7 @@ impl Group {
 }
 
 /// The array at a path, if there is one, and which files say so.
-fn find_array(path: &Path, far: Option<&Arc<Files>>, seen: &mut Seen) -> Result<Option<Array>> {
+pub fn find_array(path: &Path, far: Option<&Arc<Files>>, seen: &mut Seen) -> Result<Option<Array>> {
     let mut json = |name| {
         let path = path.join(name);
         if far.is_some() {
@@ -329,7 +340,7 @@ fn check_version(path: &Path, version: Option<&Value>) -> Result<()> {
 }
 
 /// A description, if there is such a file.
-fn json(path: &Path, far: Option<&Arc<Files>>) -> Result<Option<Value>> {
+pub fn json(path: &Path, far: Option<&Arc<Files>>) -> Result<Option<Value>> {
     read(path, far)?.map(|bytes| parse(path, &bytes)).transpose()
 }
 

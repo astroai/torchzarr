@@ -229,23 +229,30 @@ impl Sharding {
             packed.sized(size)?;
             Ok(Some(packed))
         })?;
-        let table_bytes = self.table_bytes(packed.len());
+        let packed: Vec<_> = packed.iter().map(|packed| packed.as_ref().map(Buffer::bytes)).collect();
+        self.join(&packed, out)
+    }
+
+    /// Put a shard together from its chunks, of which some may have nothing, and say how many bytes it has.
+    pub fn join(&self, chunks: &[Option<impl AsRef<[u8]>>], out: &mut Buffer) -> Result<usize> {
+        let table_bytes = self.table_bytes(chunks.len());
         let mut at = if self.starts_with_table { table_bytes } else { 0 };
-        let (mut table, mut end) = (Vec::with_capacity(PLACE * packed.len()), at);
-        for packed in &packed {
-            let place = packed.as_ref().map_or(NOBODY, |packed| [end as u64, packed.bytes().len() as u64]);
-            end += packed.as_ref().map_or(0, |packed| packed.bytes().len());
+        let (mut table, mut end) = (Vec::with_capacity(PLACE * chunks.len()), at);
+        for chunk in chunks {
+            let size = chunk.as_ref().map(|chunk| chunk.as_ref().len());
+            let place = size.map_or(NOBODY, |size| [end as u64, size as u64]);
+            end += size.unwrap_or(0);
             let number = |number: u64| if self.index.is_swapped { number.swap_bytes() } else { number };
             table.extend(place.into_iter().flat_map(|part| number(part).to_ne_bytes()));
         }
         let all = if self.starts_with_table { end } else { end + table_bytes };
         let out = out.sized(all)?;
-        for packed in packed.iter().flatten() {
-            out[at..][..packed.bytes().len()].copy_from_slice(packed.bytes());
-            at += packed.bytes().len();
+        for chunk in chunks.iter().flatten().map(AsRef::as_ref) {
+            out[at..][..chunk.len()].copy_from_slice(chunk);
+            at += chunk.len();
         }
         let mut index = Buffer::default();
-        Press::with(|press| self.index.encode(press, &table, &[packed.len(), 2], &mut index))?;
+        Press::with(|press| self.index.encode(press, &table, &[chunks.len(), 2], &mut index))?;
         let to = if self.starts_with_table { &mut out[..table_bytes] } else { &mut out[end..] };
         to.copy_from_slice(index.bytes());
         Ok(all)

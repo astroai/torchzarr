@@ -293,6 +293,21 @@ impl Codecs {
         Err(damaged!("a chunk has nothing to decode"))
     }
 
+    /// Whether this version can encode a chunk.
+    pub fn check_writable(&self) -> Result<()> {
+        let packed = self.steps.iter().filter_map(|step| match step {
+            Step::Packed(codec) => Some(codec),
+            _ => None,
+        });
+        if packed.chain([&self.codec]).any(|codec| *codec == Codec::Zfp) {
+            return Err(unsupported!("this version does not write zfp"));
+        }
+        self.steps.iter().try_for_each(|step| match step {
+            Step::Shards(shards) => shards.codecs.check_writable(),
+            _ => Ok(()),
+        })
+    }
+
     /// Encode a chunk that has this shape, and say how many bytes at the front of `out` its file has. If the bytes of
     /// numbers have the other order there, they have it already.
     pub fn encode(&self, press: &mut Press, bytes: &[u8], shape: &[usize], out: &mut Buffer) -> Result<usize> {

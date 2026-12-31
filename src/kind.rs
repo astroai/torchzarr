@@ -5,6 +5,8 @@ use half::{bf16, f16};
 use serde_json::Value;
 
 use crate::error::{argument, damaged, unsupported};
+use crate::exact::Wide;
+use crate::numbers::{Number, Numbers, with_number};
 
 /// The types of numbers that Zarr has.
 const NUMBERS: [DType; 15] = [
@@ -207,6 +209,43 @@ impl Kind {
             DType::UInt64 => whole().and_then(|x| u64::try_from(x).ok()).map(|x| x.to_ne_bytes().to_vec()),
         };
         bytes.ok_or_else(wrong)
+    }
+}
+
+impl Kind {
+    /// The opposite of [`Kind::fill`]: what a description says about the value with these bytes.
+    pub fn describe(self, bytes: &[u8], version: u8) -> Value {
+        let dtype = match self {
+            Kind::Number(dtype) => dtype,
+            Kind::Text => return String::from_utf8_lossy(bytes).into(),
+            Kind::Letters(_) => return crate::Form::from(self).text(bytes).into(),
+            Kind::Bytes(_) => {
+                let end = bytes.iter().rposition(|&byte| byte != 0).map_or(0, |last| last + 1);
+                return text_of(&bytes[..end]).into();
+            }
+            _ => return text_of(bytes).into(),
+        };
+        let numbers = Numbers::here(dtype);
+        if numbers.is_complex() {
+            let half = Kind::Number(if dtype.unit() == 4 { DType::Float32 } else { DType::Float64 });
+            return bytes.chunks(dtype.unit()).map(|bytes| half.describe(bytes, version)).collect();
+        }
+        let number = with_number!(dtype, T => T::each(bytes, numbers.is_big).next().map(Number::wide));
+        match number {
+            Some(Wide::Whole(number)) if dtype == DType::Bool => (number != 0).into(),
+            Some(Wide::Whole(number)) => i64::try_from(number).map_or_else(|_| (number as u64).into(), Value::from),
+            Some(Wide::Real(number)) if number.is_nan() => {
+                // One that is not the usual one has its bits.
+                let bits = bytes.iter().map(|byte| format!("{byte:02x}"));
+                let bits: String = if numbers.is_big { bits.collect() } else { bits.rev().collect() };
+                let is_usual = matches!(&*bits, "7e00" | "7fc0" | "7fc00000" | "7ff8000000000000");
+                if is_usual || version == 2 { "NaN".into() } else { format!("0x{bits}").into() }
+            }
+            Some(Wide::Real(f64::INFINITY)) => "Infinity".into(),
+            Some(Wide::Real(f64::NEG_INFINITY)) => "-Infinity".into(),
+            Some(Wide::Real(number)) => number.into(),
+            None => Value::Null,
+        }
     }
 }
 

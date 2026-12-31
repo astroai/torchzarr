@@ -514,6 +514,9 @@ pub struct Press {
     room: Buffer,
     /// What a chunk is on the way from its values to its file.
     pub between: [Buffer; 2],
+    /// The values of a chunk, and the bytes of its file.
+    pub values: Buffer,
+    pub file: Buffer,
 }
 
 /// The same for a chunk whose blocks may be done by others: its file, and what was in it.
@@ -553,8 +556,8 @@ impl Press {
         PRESS.with(|press| {
             let Ok(mut press) = press.try_borrow_mut() else { return work(&mut Press::default()) };
             let result = work(&mut press);
-            press.room.shrink(MOST_KEPT);
-            press.between.iter_mut().for_each(|room| room.shrink(MOST_KEPT));
+            let Press { room, between: [near, far], values, file, .. } = &mut *press;
+            [room, near, far, values, file].into_iter().for_each(|room| room.shrink(MOST_KEPT));
             result
         })
     }
