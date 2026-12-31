@@ -3,10 +3,10 @@ members = ["module"]
 
 # The same commit for all of them, and for whatever else is compiled into the same module.
 [workspace.dependencies]
-bolide-base = { git = "https://github.com/astroai/bolide", rev = "0f38c1bb744b532e16ed5fddc1d3b21f0da20462" }
-bolide-codecs = { git = "https://github.com/astroai/bolide", rev = "0f38c1bb744b532e16ed5fddc1d3b21f0da20462" }
-bolide-far = { git = "https://github.com/astroai/bolide", rev = "0f38c1bb744b532e16ed5fddc1d3b21f0da20462" }
-bolide-gather = { git = "https://github.com/astroai/bolide", rev = "0f38c1bb744b532e16ed5fddc1d3b21f0da20462" }
+bolide-base = { git = "https://github.com/astroai/bolide", rev = "8ca5861c7400232ad6732adb9f7f406a4c88a452" }
+bolide-codecs = { git = "https://github.com/astroai/bolide", rev = "8ca5861c7400232ad6732adb9f7f406a4c88a452" }
+bolide-far = { git = "https://github.com/astroai/bolide", rev = "8ca5861c7400232ad6732adb9f7f406a4c88a452" }
+bolide-gather = { git = "https://github.com/astroai/bolide", rev = "8ca5861c7400232ad6732adb9f7f406a4c88a452" }
 
 [package]
 name = "torchzarr"

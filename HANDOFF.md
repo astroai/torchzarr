@@ -4,7 +4,7 @@ State on 31 December 2026. For whoever goes on with it, a person or an agent. Th
 writes, what it promises, and how to build and test it. [The guide](docs/guide.md) is for its users.
 
 - **What it is.** Arrays of Zarr 2 and 3 into tensors and back, in Rust, without zarr-python and NumPy. It began as a part
-  of torchvisibility. It stands on [bolide](https://github.com/astroai/bolide) at `0f38c1b`, which is in its `main`.
+  of torchvisibility. It stands on [bolide](https://github.com/astroai/bolide) at `8ca5861`, which is in its `main`.
 - **State.** It reads and writes all types, codecs, filters and layouts of zarr-python 3.5, apart from what is below. All
   tests pass on Linux, macOS and Windows. All 252 answers about the public stores of
   [io-harness](https://github.com/astroai/io-harness) equal those of zarr-python. It is not on PyPI.

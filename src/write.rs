@@ -8,6 +8,7 @@ use std::{fs, io};
 
 use bolide_base::changing::{self, Changing};
 use bolide_base::publish::Draft;
+use bolide_base::system::patiently;
 use bolide_base::{Error, Result, pool};
 use bolide_codecs::Buffer;
 use bolide_far::{Part, Written};
@@ -15,7 +16,7 @@ use bolide_far::{Part, Written};
 use crate::array::LONGEST_TEXT;
 use crate::chunk::{Shards, places};
 use crate::codec::{Desk, Press};
-use crate::disk::{self, patiently};
+use crate::disk;
 use crate::error::{argument, damaged, unsupported};
 use crate::far::Files;
 use crate::{Array, Span, ahead};
@@ -326,7 +327,6 @@ impl Write<'_> {
             // Nobody else may change it between now and the end. That is so for new values of all places too: whoever has
             // read the old ones would put them back.
             let held = hold(&path)?;
-            // Whoever has made this file gave it a name first, and can still be about to write all of it.
             let old = match held.is_some() && self.needs_old(pieces) {
                 true => disk::read(&path, self.most_bytes())?.map(|(bytes, _)| bytes),
                 false => None,
@@ -572,7 +572,7 @@ fn bytes_of(values: &[&[u8]]) -> Result<Vec<u8>> {
 
 /// Keep others from changing a file, if there is one.
 pub fn hold(path: &Path) -> Result<Option<Changing>> {
-    match patiently(is_refused, || changing::hold(path, PATIENCE)) {
+    match changing::hold(path, PATIENCE) {
         Ok(held) => Ok(Some(held)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(Error::io(path, &error)),
@@ -593,7 +593,7 @@ pub fn publish(path: &Path, bytes: &[u8], replaces: bool) -> Result<bool> {
         draft.fill(&file, bytes)?;
         draft.publish(file, false)
     };
-    match patiently(is_refused, publish) {
+    match publish() {
         Ok(()) => Ok(true),
         Err(error) if !replaces && error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
         Err(error) => Err(Error::io(path, &error)),
@@ -602,14 +602,10 @@ pub fn publish(path: &Path, bytes: &[u8], replaces: bool) -> Result<bool> {
 
 /// Remove a file if it is there.
 pub fn remove(path: &Path) -> Result<bool> {
-    match patiently(is_refused, || fs::remove_file(path)) {
+    match patiently(|| fs::remove_file(path)) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(Error::io(path, &error)),
         _ => Ok(true),
     }
-}
-
-fn is_refused(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::PermissionDenied
 }
 
 #[cfg(test)]
