@@ -57,6 +57,8 @@ impl Array {
             places.sort_unstable();
             places.dedup();
             places.retain(|place| !self.is_here(place));
+            // Tables may not stay in memory, and nothing else says which shards are not there.
+            let _tables = self.ask_tables(far, &places);
             let _answers = self.ask_for(far, &places, &self.opened())?;
             self.read_jobs(some, threads)?;
         }
@@ -127,7 +129,8 @@ pub fn ask_all(parts: &[(&Array, usize, &[u64], &[Span])]) -> Vec<Asked> {
         return parts.iter().flat_map(|&(array, axes, rows, section)| array.ask_rows(axes, rows, section)).collect();
     }
     // Only the tables of shards say where the chunks are. Those of all arrays are on their way before anybody waits.
-    let _tables: Vec<_> = far.iter().map(|(array, far, places)| array.ask_tables(far, places)).collect();
-    let asked = far.iter().map(|(array, far, places)| array.ask_for(far, places, &array.opened()));
-    asked.flat_map(Result::unwrap_or_default).flatten().collect()
+    let mut asked: Vec<_> = far.iter().flat_map(|(array, far, places)| array.ask_tables(far, places)).collect();
+    let chunks = far.iter().map(|(array, far, places)| array.ask_for(far, places, &array.opened()));
+    asked.extend(chunks.flat_map(Result::unwrap_or_default).flatten());
+    asked
 }

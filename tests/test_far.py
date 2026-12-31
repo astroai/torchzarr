@@ -215,6 +215,36 @@ def test_no_table_twice(server, tmp_path):
     assert len(tables) == 3
 
 
+@pytest.mark.parametrize("kept", [0, 1 << 28])
+def test_one_read_asks_for_nothing_twice(server, tmp_path, kept):
+    """Also if nothing stays in memory, and if nobody has written a shard."""
+    values = make(tmp_path / "a.zarr", shards=(4, 40, 50))
+    group = zarr.open_group(tmp_path / "a.zarr")
+    for name in ("v0", "v1"):
+        group[name][4:8] = 0
+    values[:2, 4:8] = 0
+    starts = np.stack([rng.integers(0, n, 40) for n in (12, 31, 31)], 1)
+    store = torchzarr.open(server / "a.zarr")
+    arrays = [store[name] for name in ("v0", "v1")]
+    server.take()
+    torchzarr.keep_unpacked(kept)
+    try:
+        calls = [
+            lambda: arrays[0].crops(starts, (10, 20)),
+            lambda: store.read(["v0", "v1"], [1, 5, 9])["v1"],
+            lambda: arrays[0][...],
+        ]
+        found = []
+        for call in calls:
+            found.append(call())
+            assert max(collections.Counter(server.take()).values(), default=1) == 1
+    finally:
+        torchzarr.keep_unpacked(1 << 28)
+    crops = np.stack([values[0, t, y : y + 10, x : x + 20] for t, y, x in starts])
+    for ours, wanted in zip(found, [crops, values[1, [1, 5, 9]], values[0]], strict=True):
+        np.testing.assert_array_equal(ours, wanted)
+
+
 @pytest.mark.parametrize("at", ["start", "end"])
 def test_neighbours_in_a_shard_come_together(server, tmp_path, at):
     values = np.random.default_rng(1).normal(size=(64, 50)).astype("f4")

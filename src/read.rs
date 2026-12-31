@@ -181,8 +181,10 @@ impl Array {
         let bytes = self.size().map_or(0, |_| self.stored * self.chunk_len());
         let (places, opened) = (self.places().take(ahead::window(bytes)), self.opened());
         if let Some(far) = &self.far {
-            let asked = self.ask_for(far, &places.collect::<Vec<_>>(), &opened);
-            return asked.unwrap_or_default().into_iter().flatten().collect();
+            let places: Vec<_> = places.collect();
+            let mut asked = self.ask_tables(far, &places);
+            asked.extend(self.ask_for(far, &places, &opened).unwrap_or_default().into_iter().flatten());
+            return asked;
         }
         if is_slow() {
             for chunk in places.map_while(|place| self.chunk(&place, &opened).ok()).flatten() {
@@ -194,20 +196,15 @@ impl Array {
 
     /// Ask in the same way for the chunks that [`Array::read_rows`] needs for the same, but for no more than makes sense.
     pub fn ask_rows(&self, axes: usize, rows: &[u64], section: &[Span]) -> Vec<Asked> {
-        match &self.far {
-            _ if self.uneven.is_some() => ask_all(&[(self, axes, rows, section)]),
-            Some(far) => {
-                let places = self.places_ahead(axes, rows, section, 1);
-                let asked = self.ask_for(far, &places, &self.opened());
-                asked.unwrap_or_default().into_iter().flatten().collect()
-            }
-            None if is_slow() => {
-                let Ok(read) = self.read_of(axes, rows, section) else { return Vec::new() };
-                read.ask(&self.places_ahead(axes, rows, section, 1));
-                Vec::new()
-            }
-            None => Vec::new(),
+        if self.far.is_some() || self.uneven.is_some() {
+            return ask_all(&[(self, axes, rows, section)]);
         }
+        if is_slow()
+            && let Ok(read) = self.read_of(axes, rows, section)
+        {
+            read.ask(&self.places_ahead(axes, rows, section, 1));
+        }
+        Vec::new()
     }
 
     /// The first chunks that a read of rows needs and that are not here, if it shares its memory with so many others.
