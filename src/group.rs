@@ -10,13 +10,12 @@ use bolide_base::slow::{Timed, is_slow};
 use bolide_base::steady::steady;
 use bolide_base::{Error, File, Result, Source, Version};
 use bolide_far::{Asked, Store};
-use bolide_gather::Disk;
 use serde_json::Value;
 use serde_json::value::RawValue;
 
 use crate::error::{damaged, unsupported};
 use crate::far::Files;
-use crate::{Array, Map, Zip};
+use crate::{Array, Map, Zip, disk};
 
 /// The largest file with a description. Real ones have some kilobytes.
 pub const LONGEST: u64 = 1 << 26;
@@ -377,11 +376,7 @@ fn read(path: &Path, far: Option<&Arc<Files>>) -> Result<Option<Vec<u8>>> {
 fn read_here(path: &Path) -> Result<Option<(Vec<u8>, Arc<File>)>> {
     let mut opened = None;
     let bytes = steady(|| {
-        let file = match Disk::open(path) {
-            Ok(file) => file,
-            Err(Error::Missing(_)) => return Ok(None),
-            Err(error) => return Err(error),
-        };
+        let Some(file) = disk::open(path)? else { return Ok(None) };
         if file.size() > LONGEST {
             return Err(damaged!("{}: this file is too long", path.display()));
         }

@@ -12,7 +12,7 @@ use bolide_base::file::Bytes;
 use bolide_base::lock::Lock;
 use bolide_base::recent::Recent;
 use bolide_base::steady::{print, steady_by};
-use bolide_base::{DType, Error, Result, Source, Version, pool};
+use bolide_base::{DType, Result, Source, Version, pool};
 use bolide_codecs::Buffer;
 use bolide_far::{Part, Piece};
 use bolide_gather::{Block, Disk, Encoding, Origin, scatter};
@@ -20,13 +20,13 @@ use serde_json::Value;
 
 use crate::ahead::Ahead;
 use crate::array::{lengths, list};
-use crate::check;
 use crate::codec::{Desk, Press};
 use crate::codecs::Codecs;
 use crate::error::{damaged, unsupported};
 use crate::far::Files;
 use crate::form::Form;
 use crate::kind::Kind;
+use crate::{check, disk};
 
 /// One read keeps at most so many shards open.
 const MOST_OPEN: usize = 64;
@@ -300,7 +300,7 @@ impl Shards {
     /// Open the shard with this number, if there is such a file.
     pub fn open(&self, number: usize, path: &Path) -> Result<Option<Shard>> {
         let once = || {
-            let Some(file) = open(path)? else { return Ok(None) };
+            let Some(file) = disk::open(path)?.map(Arc::new) else { return Ok(None) };
             let shard = self.with_table(number, file.clone());
             // If the table is at the end, it is somewhere else when the file gets longer.
             file.file().check()?;
@@ -433,8 +433,8 @@ impl Shard {
 impl Chunk {
     /// The chunk that has a file of its own, if somebody wrote it.
     pub fn open(path: &Path) -> Result<Option<Chunk>> {
-        let chunk = |file: Arc<Disk>| Chunk { range: 0..file.size(), home: Home::Disk(file) };
-        Ok(open(path)?.map(chunk))
+        let chunk = |file: Disk| Chunk { range: 0..file.size(), home: Home::Disk(Arc::new(file)) };
+        Ok(disk::open(path)?.map(chunk))
     }
 
     pub fn from_afar(bytes: Piece, path: PathBuf, version: Version) -> Chunk {
@@ -551,12 +551,4 @@ pub fn next(place: &mut [usize], counts: &[usize]) {
 /// The number of a place in a grid with so many places along each axis.
 fn number(place: impl Iterator<Item = usize>, counts: &[usize]) -> usize {
     place.zip(counts).fold(0, |number, (place, count)| number * count + place)
-}
-
-fn open(path: &Path) -> Result<Option<Arc<Disk>>> {
-    match Disk::open(path) {
-        Ok(file) => Ok(Some(Arc::new(file))),
-        Err(Error::Missing(_)) => Ok(None),
-        Err(error) => Err(error),
-    }
 }

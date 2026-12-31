@@ -112,7 +112,7 @@ def test_only_what_has_values_has_a_file(tmp_path):
     for shards in [None, (20, 10)]:
         path = tmp_path / f"{shards}"
         array = torchzarr.create_array(path, values, chunks=(5, 5), shards=shards)
-        files = sorted(str(file.relative_to(path / "c")) for file in (path / "c").rglob("*") if file.is_file())
+        files = sorted(file.relative_to(path / "c").as_posix() for file in (path / "c").rglob("*") if file.is_file())
         assert files == (["1/0"] if shards else ["5/0"])
         array[25, 3] = 0
         assert not [file for file in (path / "c").rglob("*") if file.is_file()]

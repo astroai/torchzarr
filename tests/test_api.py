@@ -1,5 +1,6 @@
 """What one can ask for: indices, crops, several arrays, times, other processes."""
 
+import multiprocessing
 import pickle
 import time
 
@@ -200,7 +201,7 @@ class Times(torch.utils.data.Dataset):
 
 def test_workers(store):
     once = torchzarr.open(store).read(["temperature", "surface/wind"])
-    for context in ("fork", "spawn"):
+    for context in {"fork", "spawn"}.intersection(multiprocessing.get_all_start_methods()):
         loader = torch.utils.data.DataLoader(Times(store), batch_size=5, num_workers=2, multiprocessing_context=context)
         batches = list(loader)
         for name, values in once.items():

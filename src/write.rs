@@ -16,6 +16,7 @@ use bolide_far::{Part, Written};
 use crate::array::LONGEST_TEXT;
 use crate::chunk::{Shards, places};
 use crate::codec::{Desk, Press};
+use crate::disk::patiently;
 use crate::error::{argument, damaged, unsupported};
 use crate::far::Files;
 use crate::{Array, Span, ahead};
@@ -581,7 +582,7 @@ fn bytes_of(values: &[&[u8]]) -> Result<Vec<u8>> {
 
 /// Keep others from changing a file, if there is one.
 pub fn hold(path: &Path) -> Result<Option<Changing>> {
-    match changing::hold(path, PATIENCE) {
+    match patiently(is_refused, || changing::hold(path, PATIENCE)) {
         Ok(held) => Ok(Some(held)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(Error::io(path, &error)),
@@ -602,7 +603,7 @@ pub fn publish(path: &Path, bytes: &[u8], replaces: bool) -> Result<bool> {
         draft.fill(&file, bytes)?;
         draft.publish(file, false)
     };
-    match publish() {
+    match patiently(is_refused, publish) {
         Ok(()) => Ok(true),
         Err(error) if !replaces && error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
         Err(error) => Err(Error::io(path, &error)),
@@ -611,10 +612,14 @@ pub fn publish(path: &Path, bytes: &[u8], replaces: bool) -> Result<bool> {
 
 /// Remove a file if it is there.
 pub fn remove(path: &Path) -> Result<bool> {
-    match fs::remove_file(path) {
+    match patiently(is_refused, || fs::remove_file(path)) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(Error::io(path, &error)),
         _ => Ok(true),
     }
+}
+
+fn is_refused(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::PermissionDenied
 }
 
 #[cfg(test)]

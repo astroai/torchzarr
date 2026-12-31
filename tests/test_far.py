@@ -49,6 +49,9 @@ class Server(http.server.ThreadingHTTPServer):
 
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    # An answer goes out in two parts, and the second would wait until the client has confirmed the first, which macOS does
+    # after up to 0.1 seconds.
+    disable_nagle_algorithm = True
 
     def do_GET(self):
         server, name, part = self.server, self.path.lstrip("/"), self.headers.get("Range")
@@ -85,7 +88,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         path = server.folder / name
         if status == 200 and self.command == "PUT":
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(body)
+            # As with every store of objects, nobody can see half of a new file.
+            new = path.with_name(f".{threading.get_ident()}")
+            new.write_bytes(body)
+            new.replace(path)
         elif status == 200:
             status = 200 if path.exists() else 404
             path.unlink(missing_ok=True)
@@ -123,13 +129,14 @@ def server(tmp_path):
 def in_time(server, trips, call):
     """What `call` returns, if it takes less time than so many answers one after the other. Other tests need the processor
     as well, so one of a few tries has to be quick enough."""
+    tries = []
     for _ in range(5):
         begin = time.perf_counter()
         found = call()
-        took = time.perf_counter() - begin
-        if took < trips * server.delay:
+        tries.append(round(time.perf_counter() - begin, 2))
+        if tries[-1] < trips * server.delay:
             return found
-    pytest.fail(f"it took {took:.2f} seconds, and one answer takes {server.delay}")
+    pytest.fail(f"it took {tries} seconds, and one answer takes {server.delay}. At most {server.most} came at once")
 
 
 def make(path, version=3, shards=None, count=5):
@@ -384,7 +391,7 @@ def test_groups_that_are_made_there(version):
 
 @pytest.mark.parametrize("shards", [None, (8, 8)])
 def test_many_files_at_the_same_time(server, shards):
-    server.delay = 0.1
+    server.delay = 0.3
     values = torch.randn(64, 8)
     options = {"chunks": (2, 8), "shards": shards, "codecs": []}
     # Three questions for what is there, one for the description, and one for the chunks.
@@ -421,8 +428,11 @@ def test_nobody_reads_an_old_chunk(writable):
     def read():
         while done < 30:
             before = done
-            value = array[5:8]
-            if value.min() < before or len(set(value.tolist())) > 1:
+            try:
+                value = array[5:8].tolist()
+            except OSError as error:
+                value = [-1, str(error)]
+            if value[0] < before or len(set(value)) > 1:
                 failed.append((before, value))
 
     threads = [threading.Thread(target=read) for _ in range(3)]

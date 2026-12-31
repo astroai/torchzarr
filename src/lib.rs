@@ -28,6 +28,7 @@ mod chunk;
 mod codec;
 mod codecs;
 mod create;
+mod disk;
 mod error;
 mod exact;
 mod far;
