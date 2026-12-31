@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use bolide_base::lock::Lock;
 use bolide_base::slow::{Timed, is_slow};
-use bolide_base::steady::steady;
 use bolide_base::{Error, File, Result, Source, Version};
 use bolide_far::{Asked, Store};
 use serde_json::Value;
@@ -323,7 +322,7 @@ pub fn find_array(path: &Path, far: Option<&Arc<Files>>, seen: &mut Seen) -> Res
         if far.is_some() {
             return json(&path, far);
         }
-        let (bytes, file) = read_here(&path)?.unzip();
+        let (bytes, file) = disk::read(&path, LONGEST)?.unzip();
         seen.is_young |= file.as_ref().is_some_and(|file| !file.is_settled());
         seen.files.push((name, file.map(|file| file.opened())));
         bytes.map(|bytes| parse(&path, &bytes)).transpose()
@@ -368,25 +367,8 @@ fn is_there(path: &Path, far: Option<&Arc<Files>>) -> Result<bool> {
 fn read(path: &Path, far: Option<&Arc<Files>>) -> Result<Option<Vec<u8>>> {
     match far {
         Some(far) => far.description(path),
-        None => Ok(read_here(path)?.map(|(bytes, _)| bytes)),
+        None => Ok(disk::read(path, LONGEST)?.map(|(bytes, _)| bytes)),
     }
-}
-
-/// The bytes of a file on a disk, if there is one, and the file that had them.
-fn read_here(path: &Path) -> Result<Option<(Vec<u8>, Arc<File>)>> {
-    let mut opened = None;
-    let bytes = steady(|| {
-        let Some(file) = disk::open(path)? else { return Ok(None) };
-        if file.size() > LONGEST {
-            return Err(damaged!("{}: this file is too long", path.display()));
-        }
-        let bytes = file.read_range(0..file.size());
-        // It may be longer by now.
-        file.file().check()?;
-        opened = Some(file.file().clone());
-        bytes.map(Some)
-    })?;
-    Ok(bytes.zip(opened))
 }
 
 fn map(value: Option<Value>) -> Map {

@@ -4,11 +4,9 @@ State on 31 December 2026. For whoever goes on with it, a person or an agent. Th
 writes, what it promises, and how to build and test it. [The guide](docs/guide.md) is for its users.
 
 - **What it is.** Arrays of Zarr 2 and 3 into tensors and back, in Rust, without zarr-python and NumPy. It began as a part
-  of torchvisibility. It stands on [bolide](https://github.com/astroai/bolide) at `0f38c1b`, the end of the branch of
-  [bolide's pull request 1](https://github.com/astroai/bolide/pull/1). That has to be merged with a merge commit, or cargo
-  does not find this commit any more.
+  of torchvisibility. It stands on [bolide](https://github.com/astroai/bolide) at `0f38c1b`, which is in its `main`.
 - **State.** It reads and writes all types, codecs, filters and layouts of zarr-python 3.5, apart from what is below. All
-  tests pass on Linux. All 252 answers about the public stores of
+  tests pass on Linux, macOS and Windows. All 252 answers about the public stores of
   [io-harness](https://github.com/astroai/io-harness) equal those of zarr-python. It is not on PyPI.
 
 ## How it is made
@@ -27,6 +25,6 @@ writes, what it promises, and how to build and test it. [The guide](docs/guide.m
 1. torchvisibility still has a copy of the reader. Its branch takes this one.
 2. Not covered: Icechunk, floats of 8 bits and fewer, and writes of zfp, of whole numbers with 2 or 4 bits and into zip
    files. All of them are errors that say so. Zstandard's own checksum is checked in a read, and not written.
-3. The wheels for the Mac, ARM and Windows have not run anywhere, and no GPU has been tried.
+3. No GPU has been tried. For the Mac, ARM and Windows, only GitHub's checks have run it.
 4. A new commit of bolide has to be taken by all libraries that stand on it at the same time. bolide's own `HANDOFF.md`
    has the list.

@@ -1,5 +1,6 @@
 """Files that another program changes, and those that are damaged."""
 
+import contextlib
 import itertools
 import json
 import shutil
@@ -29,7 +30,9 @@ def test_a_chunk_that_another_program_writes(tmp_path, codec, shards):
     def write():
         i = 2
         while not stop.is_set():
-            array[:] = i
+            # On Windows, zarr-python cannot replace a file that somebody reads just then, and gives up after 0.3 s.
+            with contextlib.suppress(PermissionError):
+                array[:] = i
             i += 1
 
     writer = threading.Thread(target=write)

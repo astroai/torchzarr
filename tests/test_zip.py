@@ -164,6 +164,23 @@ def test_damaged_files(tmp_path):
     assert wrong > 300
 
 
+@pytest.mark.parametrize("name", ["x", "s"])
+def test_a_wrong_name_in_the_list(tmp_path, server, name):
+    """The chunk of one place never stands for that of another one."""
+    make(tmp_path / "a.zip")
+    with zipfile.ZipFile(tmp_path / "a.zip") as file:
+        first, last = [each for each in file.namelist() if each in (f"{name}/c/0/0", f"{name}/c/0/1")]
+    # The list is at the end, and the last file with a name counts.
+    before, _, after = (tmp_path / "a.zip").read_bytes().rpartition(last.encode())
+    (tmp_path / "a.zip").write_bytes(before + first.encode() + after)
+    place = (0, 0) if first.endswith("0") else (0, -1 if name == "s" else 5)
+    for source in [tmp_path / "a.zip", server / "a.zip"]:
+        array = torchzarr.open(source)[name]
+        for wanted in [slice(None), place]:
+            with pytest.raises(OSError, match=f"{first}: .* has another name there"):
+                array[wanted]
+
+
 @pytest.mark.parametrize("size", [0, 5, 21, 22, 40, 70000])
 def test_no_zip_files(tmp_path, size):
     (tmp_path / "a.zip").write_bytes(b"P" * size)

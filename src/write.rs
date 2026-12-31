@@ -2,7 +2,6 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
 use std::{fs, io};
@@ -16,7 +15,7 @@ use bolide_far::{Part, Written};
 use crate::array::LONGEST_TEXT;
 use crate::chunk::{Shards, places};
 use crate::codec::{Desk, Press};
-use crate::disk::patiently;
+use crate::disk::{self, patiently};
 use crate::error::{argument, damaged, unsupported};
 use crate::far::Files;
 use crate::{Array, Span, ahead};
@@ -327,8 +326,11 @@ impl Write<'_> {
             // Nobody else may change it between now and the end. That is so for new values of all places too: whoever has
             // read the old ones would put them back.
             let held = hold(&path)?;
-            let old =
-                held.as_ref().filter(|_| self.needs_old(pieces)).map(|held| self.read(held, &path)).transpose()?;
+            // Whoever has made this file gave it a name first, and can still be about to write all of it.
+            let old = match held.is_some() && self.needs_old(pieces) {
+                true => disk::read(&path, self.most_bytes())?.map(|(bytes, _)| bytes),
+                false => None,
+            };
             let is_done = match (self.make(pieces, old.as_deref(), threads, &mut file)?, &held) {
                 (true, held) => publish(&path, file.bytes(), held.is_some())?,
                 (false, Some(_)) => remove(&path)?,
@@ -400,18 +402,6 @@ impl Write<'_> {
         match &self.array.shards {
             Some(shards) => shards.sharding.most_bytes(self.bytes_of_file()) as u64,
             None => self.array.most_bytes() as u64,
-        }
-    }
-
-    /// All of a file that nobody else changes.
-    fn read(&self, held: &Changing, path: &Path) -> Result<Vec<u8>> {
-        let mut bytes = Vec::new();
-        let most = self.most_bytes();
-        let read = (&**held).take(most.saturating_add(1)).read_to_end(&mut bytes);
-        read.map_err(|error| Error::io(path, &error))?;
-        match bytes.len() as u64 > most {
-            true => Err(damaged!("{}: this file is too long", path.display())),
-            false => Ok(bytes),
         }
     }
 

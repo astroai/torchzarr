@@ -133,11 +133,11 @@ impl Zip {
     }
 
     /// Everything that is needed to know where these files begin, for a server that takes a while for each question.
-    fn find(&self, entries: &[&Arc<Entry>], far: &Far) -> Result<()> {
-        let heads = entries.iter().map(|entry| part(entry.head..entry.head.saturating_add(HEAD as u64)));
-        for (entry, asked) in entries.iter().zip(far.ask(&heads.collect::<Vec<_>>())?) {
+    fn find(&self, files: &[&Coming], far: &Far) -> Result<()> {
+        let heads = files.iter().map(|coming| part(coming.entry.head()));
+        for (coming, asked) in files.iter().zip(far.ask(&heads.collect::<Vec<_>>())?) {
             let head = asked.wait()?.ok_or_else(gone)?;
-            entry.find(head.get())?;
+            coming.entry.find(head.get(), &coming.path).map_err(|error| error.at(&coming.path))?;
         }
         Ok(())
     }
@@ -167,7 +167,7 @@ impl Store for Zip {
         if let Home::Far(far) = &*self.home {
             // Nobody knows where the parts of a file are before its head has come. All of a file comes with its head.
             let is_lost = |coming: &&Coming| coming.entry.start().is_none() && !coming.is_whole();
-            let lost: Vec<_> = coming.iter().flatten().filter(is_lost).map(|coming| &coming.entry).collect();
+            let lost: Vec<_> = coming.iter().flatten().filter(is_lost).collect();
             self.find(&lost, far)?;
             let ranges = coming.iter().flatten().map(|coming| part(coming.place()));
             let asked = far.ask(&ranges.collect::<Vec<_>>())?;
@@ -269,10 +269,20 @@ impl Entry {
         Some(self.start.load(Relaxed)).filter(|&start| start > 0)
     }
 
-    /// The same from its head, whose own numbers are the ones that count.
-    fn find(&self, head: &[u8]) -> Result<u64> {
-        let head = head.first_chunk::<HEAD>().filter(|head| head.starts_with(b"PK\x03\x04"));
-        let head = head.ok_or_else(|| damaged!("there is no file where the list says so"))?;
+    /// Where its head is, with the name.
+    fn head(&self) -> Range<u64> {
+        self.head..self.head.saturating_add(HEAD as u64 + self.names)
+    }
+
+    /// Where its bytes begin, from its head, whose own numbers are the ones that count.
+    fn find(&self, head: &[u8], path: &str) -> Result<u64> {
+        let head = head.split_at_checked(HEAD).filter(|(head, _)| head.starts_with(b"PK\x03\x04"));
+        let (head, names) = head.ok_or_else(|| damaged!("there is no file where the list says so"))?;
+        let name = names.get(..usize::from(short(head, 26)));
+        // Otherwise, a chunk could stand for that of another place.
+        if name.is_none_or(|name| String::from_utf8_lossy(name) != path) {
+            return Err(damaged!("the list says where this file is, but it has another name there"));
+        }
         let names = u64::from(short(head, 26)) + u64::from(short(head, 28));
         let start = self.head.checked_add(HEAD as u64 + names).ok_or_else(gone)?;
         self.start.store(start, Relaxed);
@@ -311,11 +321,11 @@ impl Coming {
 
     /// What to ask a server for: the part, or all of a file, with its head if nobody has seen that.
     fn place(&self) -> Range<u64> {
-        let Entry { head, names, packed, .. } = *self.entry;
+        let Entry { head, packed, .. } = *self.entry;
         match self.entry.start() {
             Some(start) if self.is_whole() => start..start.saturating_add(packed),
             Some(start) => start.saturating_add(self.range.start)..start.saturating_add(self.range.end),
-            None => head..head.saturating_add(HEAD as u64 + names + MORE).saturating_add(packed),
+            None => head..self.entry.head().end.saturating_add(MORE).saturating_add(packed),
         }
     }
 
@@ -326,8 +336,8 @@ impl Coming {
         let here = here.transpose()?;
         let start = match (entry.start(), &here) {
             (Some(start), _) => start,
-            (None, Some((at, piece))) if *at == entry.head => entry.find(piece.get())?,
-            _ => entry.find((*self.home.read(entry.head..entry.head.saturating_add(HEAD as u64))?).as_ref())?,
+            (None, Some((at, piece))) if *at == entry.head => entry.find(piece.get(), &self.path)?,
+            _ => entry.find((*self.home.read(entry.head())?).as_ref(), &self.path)?,
         };
         let wanted = if self.is_whole() { 0..entry.packed } else { self.range.clone() };
         let wanted = start.checked_add(wanted.start).zip(start.checked_add(wanted.end));

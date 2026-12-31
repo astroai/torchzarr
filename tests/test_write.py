@@ -4,6 +4,7 @@ import json
 import math
 import multiprocessing
 import pickle
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import numcodecs
@@ -551,6 +552,23 @@ def test_files_that_come_and_go(tmp_path, shards):
     [process.join() for process in processes]
     assert all(process.exitcode == 0 for process in processes)
     assert torchzarr.open(tmp_path / "a")[:].tolist() == [1, 2, 3, 4, 0, 0, 0, 0]
+
+
+@pytest.mark.parametrize("shards", [None, 8])
+def test_a_change_waits_for_a_file_that_is_just_made(tmp_path, shards):
+    """Whoever makes a file writes all of it at once, just after it has its name."""
+    array = torchzarr.create_array(tmp_path / "a", torch.arange(8), chunks=8, shards=shards, codecs=[])
+    path = tmp_path / "a" / "c" / "0"
+    whole = path.read_bytes()
+    with ThreadPoolExecutor(1) as other:
+        for i in range(10):
+            path.unlink()
+            with open(path, "xb", buffering=0) as file:
+                change = other.submit(array.__setitem__, 0, -i)
+                time.sleep(0.002)
+                file.write(whole)
+            change.result()
+            assert array[:].tolist() == [-i, 1, 2, 3, 4, 5, 6, 7]
 
 
 def write_all(path, _):
