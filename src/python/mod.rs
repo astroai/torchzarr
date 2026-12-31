@@ -1,24 +1,27 @@
 //! The classes for Python.
 
+mod ice;
 mod new;
 mod plain;
 mod select;
 mod take;
 mod values;
 
+use std::ffi::CString;
 use std::iter;
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::sync::Arc;
 
 use bolide_base::lock::Latest;
-use bolide_base::python::{Goal, Library, View};
+use bolide_base::python::{Goal, Library, View, known};
 use bolide_base::{DType, Error, pool, recent};
 use bolide_far::python::{Given, away};
 use pyo3::exceptions::{PyKeyError, PyOSError, PyPermissionError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 
-use crate::{Along, Array, Form, Kind, Map, Node, Span, Value, Zip, ask_all};
+use crate::{Along, Array, Form, Ice, Kind, Map, Node, Span, Value, Zip, ask_all};
 use new::New;
 use select::{Boxes, Selection};
 use take::Taken;
@@ -32,9 +35,17 @@ struct Root {
     source: Py<PyAny>,
     goal: Goal,
     is_writable: bool,
+    /// The name of the version, if the store has several, and who has the chunks that are not in it.
+    snapshot: Option<String>,
+    elsewhere: Option<Py<PyAny>>,
 }
 
 impl Root {
+    /// What somebody has just made, and can change.
+    fn new(source: &Bound<'_, PyAny>, goal: Goal) -> Root {
+        Root { source: source.clone().unbind(), goal, is_writable: true, snapshot: None, elsewhere: None }
+    }
+
     fn check_writable(&self) -> PyResult<()> {
         match self.is_writable {
             true => Ok(()),
@@ -91,7 +102,7 @@ impl<'a> Rows<'a> {
     fn new(array: &'a Array, selection: &'a Selection) -> PyResult<Rows<'a>> {
         let (axes, rows, section) = match array.form.kind.is_any_length() {
             true => (array.shape.len(), selection.values(&array.shape)?, &[][..]),
-            false => selection.rows(&array.shape)?,
+            false => selection.rows(array)?,
         };
         Ok(Rows { array, axes, rows, section, shape: &selection.shape })
     }
@@ -208,6 +219,12 @@ impl Dataset {
 
 #[pymethods]
 impl Dataset {
+    /// The name of the version that this is, if the store is one of Icechunk. `open` finds the same version with it.
+    #[getter]
+    fn snapshot(&self) -> Option<&str> {
+        self.root.snapshot.as_deref()
+    }
+
     #[getter]
     fn path(&self) -> Name {
         name(self.array.get().path())
@@ -439,7 +456,8 @@ fn reduce<'py>(py: Python<'py>, root: &Root, place: &str, fields: &[String]) -> 
     let again = py.import("torchzarr._native")?.getattr("_again")?;
     let (library, device) = root.goal.names(py)?;
     let mode = if root.is_writable { "r+" } else { "r" };
-    (again, (&root.source, library, device, mode, place, fields).into_pyobject(py)?).into_pyobject(py)
+    let version = (&root.snapshot, &root.elsewhere);
+    (again, (&root.source, library, device, mode, place, fields, version).into_pyobject(py)?).into_pyobject(py)
 }
 
 /// Something in a store that has come from another process.
@@ -451,10 +469,23 @@ fn _again<'py>(
     mode: &str,
     place: &str,
     fields: Vec<String>,
+    version: (Option<String>, Option<Bound<'py, PyAny>>),
 ) -> PyResult<Bound<'py, PyAny>> {
-    let root = open(source, library, device, mode)?;
+    let root = open(source, library, device, mode, None, None, version.0, version.1)?;
     let all = if place.is_empty() { root } else { root.get_item(place)? };
     fields.iter().try_fold(all, |array, name| array.get_item(name))
+}
+
+/// What `open` and the other functions give back.
+fn first<'py>(py: Python<'py>, root: Root, node: Node) -> PyResult<Bound<'py, PyAny>> {
+    // Whoever is inside of a store of zarr-python knows the store.
+    let source = root.source.bind(py);
+    let place = source.getattr_opt("store_path")?.unwrap_or_else(|| source.clone());
+    let store = place.getattr_opt("store")?.unwrap_or(place);
+    if store.get_type().name()? == "IcechunkStore" {
+        node.grow_first();
+    }
+    object(py, &Arc::new(root), node, String::new())
 }
 
 fn object<'py>(py: Python<'py>, root: &Arc<Root>, node: Node, place: String) -> PyResult<Bound<'py, PyAny>> {
@@ -524,6 +555,12 @@ impl Group {
     #[getter]
     fn path(&self) -> Name {
         name(self.group.get().path())
+    }
+
+    /// The name of the version that this is, if the store is one of Icechunk. `open` finds the same version with it.
+    #[getter]
+    fn snapshot(&self) -> Option<&str> {
+        self.root.snapshot.as_deref()
     }
 
     #[getter]
@@ -728,22 +765,41 @@ fn is_name(path: &str) -> bool {
 /// It takes a path, an address such as "https://…" or "s3://…", a mapping of fsspec or a store of Zarr. `library` says
 /// what tensors are made: "torch", "jax", "numpy", or None for arrays that any library can take. PyTorch can have them on
 /// another `device`. With the `mode` "r+", it can also be changed.
+///
+/// Of a store of Icechunk, it opens the newest version of the branch "main", or that of another `branch`, a `tag` or a
+/// `snapshot`. `elsewhere` says from where chunks may come that are not in the store: the begin of their addresses, a list
+/// of them, or a dict that also says who has these files.
 #[pyfunction]
-#[pyo3(signature = (source, library=Library::PyTorch, device=None, mode="r"))]
+#[pyo3(signature = (source, library=Library::PyTorch, device=None, mode="r", *, branch=None, tag=None, snapshot=None,
+    elsewhere=None))]
+#[allow(clippy::too_many_arguments)]
 fn open<'py>(
     source: &Bound<'py, PyAny>,
     library: Library,
     device: Option<Bound<'py, PyAny>>,
     mode: &str,
+    branch: Option<String>,
+    tag: Option<String>,
+    snapshot: Option<String>,
+    elsewhere: Option<Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let goal = Goal::new(library, device)?;
+    let (py, goal) = (source.py(), Goal::new(library, device)?);
     let is_writable = match mode {
         "r" => false,
         "r+" => true,
         _ => return Err(PyValueError::new_err(format!("the mode is \"r\" or \"r+\", and not {mode:?}"))),
     };
     let (given, is_zip) = (given(source)?, source.hasattr("read")?);
-    let node = away(source.py(), || match given {
+    let at = ice::at(branch, tag, snapshot)?;
+    let is_version = at.is_some() || elsewhere.is_some();
+    let (at, places) =
+        (at.unwrap_or_default(), elsewhere.as_ref().map(ice::elsewhere).transpose()?.unwrap_or_default());
+    let node = away(py, || match given {
+        Given::Path(path) if is_version => Ice::open(&path, &at, places)?.node(path),
+        Given::Store(store, name) if is_version => {
+            Ice::open_from(store, &at, places).map_err(|error| error.at(&name))?.node(name)
+        }
+        Given::Bytes(_) if is_version => Err(Error::Argument("bytes have no versions".into())),
         Given::Path(path) => Node::open(path),
         // The file system of fsspec for zip files gives the files that are inside.
         Given::Store(store, name) if is_zip || name.ends_with(".zip") && !name.starts_with("zip://") => {
@@ -752,17 +808,39 @@ fn open<'py>(
         Given::Store(store, name) => Node::open_from(store, name),
         Given::Bytes(bytes) => Node::open_from(Arc::new(Zip::of_bytes(bytes)?), "a zip file in memory"),
     })?;
-    let root = Arc::new(Root { source: source.clone().unbind(), goal, is_writable });
-    object(source.py(), &root, node, String::new())
+    let snapshot = node.snapshot().map(str::to_owned);
+    let (source, elsewhere) = (source.clone().unbind(), elsewhere.map(Bound::unbind));
+    first(py, Root { source, goal, is_writable, snapshot, elsewhere }, node)
 }
 
-/// The other stores of Zarr are something to fsspec already.
+/// Whatever somebody gives for a store: also those of zarr-python, and places, groups and arrays in them.
 fn given(source: &Bound<'_, PyAny>) -> PyResult<Given> {
     match source.get_type().name()?.to_str()? {
         "LocalStore" => Given::of(&source.getattr("root")?),
         "ZipStore" => Given::of(&source.getattr("path")?),
+        _ if ["store_path", "list_dir"].iter().any(|name| source.hasattr(name).unwrap_or(false))
+            || source.hasattr("store")? && source.hasattr("path")? =>
+        {
+            static FIND: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+            Given::of(&function(source.py(), &FIND, ("stores", include_str!("stores.py")), "find")?.call1((source,))?)
+        }
         _ => Given::of(source),
     }
+}
+
+/// A function of a file in Python that is a part of this library: the name and the text of that file, and its name.
+fn function<'py>(
+    py: Python<'py>,
+    cell: &'static PyOnceLock<Py<PyAny>>,
+    (file, text): (&str, &str),
+    name: &str,
+) -> PyResult<&'py Bound<'py, PyAny>> {
+    let run = || {
+        let [text, path, file] =
+            [text, &format!("torchzarr/{file}.py"), &format!("torchzarr.{file}")].map(CString::new);
+        Ok::<_, PyErr>(PyModule::from_code(py, &text?, &path?, &file?)?.getattr(name)?.unbind())
+    };
+    Ok(known(py, cell, run)?.bind(py))
 }
 
 fn no_store() -> Error {
@@ -788,8 +866,7 @@ fn create<'py>(
         Given::Store(store, name) => crate::Group::create_from(store, name, version, &attributes, overwrite),
         Given::Bytes(_) => Err(no_store()),
     })?;
-    let root = Arc::new(Root { source: path.clone().unbind(), goal, is_writable: true });
-    object(py, &root, Node::Group(group), String::new())
+    first(py, Root::new(path, goal), Node::Group(group))
 }
 
 /// Make a new array that is in no group, and otherwise as `Group.create_array` does.
@@ -828,9 +905,7 @@ fn create_array<'py>(
         fill_new(&array, taken.as_ref(), threads)?;
         Ok(array)
     })?;
-    let goal = Goal::from(Library::PyTorch);
-    let root = Arc::new(Root { source: path.clone().unbind(), goal, is_writable: true });
-    object(py, &root, Node::Array(array.into()), String::new())
+    first(py, Root::new(path, Goal::from(Library::PyTorch)), Node::Array(array.into()))
 }
 
 fn fill_new(array: &Array, taken: Option<&Taken>, threads: usize) -> bolide_base::Result<()> {

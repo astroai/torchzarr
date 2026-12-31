@@ -4,7 +4,7 @@ use bolide_base::python::index::{self, Pick};
 use pyo3::exceptions::PyIndexError;
 use pyo3::prelude::*;
 
-use crate::{Along, Span};
+use crate::{Along, Array, Span};
 
 /// More rows than this are too many to have a number each.
 const MOST_ROWS: usize = 1 << 28;
@@ -62,7 +62,11 @@ impl Selection {
 
     /// What [`crate::Array::read_rows`] needs: the number of the first axes, and the rows. Those are for all axes up to the
     /// one with the list. The spans of the others follow.
-    pub fn rows(&self, lens: &[usize]) -> PyResult<(usize, Vec<u64>, &[Span])> {
+    pub fn rows(&self, array: &Array) -> PyResult<(usize, Vec<u64>, &[Span])> {
+        if self.list.is_none() && !array.has_long_rows(&self.spans) {
+            return Ok((0, vec![0], &self.spans));
+        }
+        let lens = &array.shape;
         let axes = self.list.as_ref().map_or(lens.len().min(1), |(axis, _)| axis + 1);
         let count = (0..axes).try_fold(1, |all: usize, axis| all.checked_mul(self.spans[axis].count));
         if count.is_none_or(|count| count > MOST_ROWS) {

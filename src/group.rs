@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::DirEntry;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
 
 use bolide_base::lock::Lock;
 use bolide_base::slow::{Timed, is_slow};
@@ -14,7 +15,7 @@ use serde_json::value::RawValue;
 
 use crate::error::{damaged, unsupported};
 use crate::far::Files;
-use crate::{Array, Map, Zip, disk};
+use crate::{Array, At, Ice, Map, Zip, disk, loose};
 
 /// The largest file with a description. Real ones have some kilobytes.
 pub const LONGEST: u64 = 1 << 26;
@@ -27,16 +28,38 @@ pub enum Node {
 }
 
 impl Node {
-    /// Open a folder, or a zip file with one.
+    /// Open a folder, a zip file with one, or the newest version of a store of Icechunk.
     pub fn open(path: impl Into<PathBuf>) -> Result<Node> {
-        let path = path.into();
-        Node::expect(&path, in_zip(&path)?.as_ref())
+        open(&path.into(), Node::expect)
     }
 
     /// Open something that is not on a disk of this machine.
     pub fn open_from(store: Arc<dyn Store>, name: impl Into<PathBuf>) -> Result<Node> {
-        let far = Files::open(store, name)?;
-        Node::expect(far.name(), Some(&far))
+        Node::of_files(&files_of(store, name.into())?)
+    }
+
+    pub(crate) fn of_files(far: &Arc<Files>) -> Result<Node> {
+        Node::expect(far.name(), Some(far))
+    }
+
+    fn far(&self) -> Option<&Files> {
+        match self {
+            Node::Group(group) => group.far.as_deref(),
+            Node::Array(array) => array.far.as_deref(),
+        }
+    }
+
+    /// The name of the version that this is, if the store keeps the older ones too, as those of Icechunk do.
+    pub fn snapshot(&self) -> Option<&str> {
+        self.far()?.snapshot()
+    }
+
+    /// From now on, arrays from here that become longer say so before their new values are written. This is for stores
+    /// that refuse a chunk behind the end of an array, and that nobody else sees before all is done.
+    pub fn grow_first(&self) {
+        if let Some(far) = self.far() {
+            far.grows_first().store(true, Relaxed);
+        }
     }
 
     pub(crate) fn find(path: &Path, far: Option<&Arc<Files>>) -> Result<Option<Node>> {
@@ -131,21 +154,20 @@ pub struct Seen {
 }
 
 impl Group {
-    /// Open a folder, or a zip file with one.
+    /// Open a folder, a zip file with one, or the newest version of a store of Icechunk.
     pub fn open(path: impl Into<PathBuf>) -> Result<Group> {
-        let path = path.into();
-        Group::expect(&path, in_zip(&path)?.as_ref())
+        open(&path.into(), Group::expect)
     }
 
     /// Open a group that is not on a disk of this machine.
     pub fn open_from(store: Arc<dyn Store>, name: impl Into<PathBuf>) -> Result<Group> {
-        let far = Files::open(store, name)?;
+        let far = files_of(store, name.into())?;
         Group::expect(far.name(), Some(&far))
     }
 
     /// The same, or nothing if the store has something else.
     pub fn find_from(store: Arc<dyn Store>, name: impl Into<PathBuf>) -> Result<Option<Group>> {
-        let far = Files::open(store, name)?;
+        let far = files_of(store, name.into())?;
         Group::find(far.name(), Some(&far))
     }
 
@@ -310,9 +332,30 @@ impl Group {
     }
 }
 
-/// What is in the zip file at this path, if that is a file.
-fn in_zip(path: &Path) -> Result<Option<Arc<Files>>> {
-    path.is_file().then(|| Files::open(Arc::new(Zip::open(path)?), path)).transpose()
+/// Open what is at a path. Who has an ordinary store does not wait until somebody has looked for others.
+fn open<T>(path: &Path, expect: impl Fn(&Path, Option<&Arc<Files>>) -> Result<T>) -> Result<T> {
+    if path.is_file() {
+        return expect(path, Some(&Files::open(Arc::new(Zip::open(path)?), path)?));
+    }
+    let found = expect(path, None);
+    if !matches!(found, Err(Error::Missing(_))) || !Ice::is_at(path) {
+        return found;
+    }
+    expect(path, Some(&Ice::open(path, &At::default(), Vec::new())?.files(path)?))
+}
+
+/// The files of a store, which can also be one of Icechunk if it does not describe anything itself.
+fn files_of(store: Arc<dyn Store>, name: PathBuf) -> Result<Arc<Files>> {
+    let files = Files::open(store.clone(), &name);
+    if files.as_ref().is_ok_and(|files| files.has(&name)) {
+        return files;
+    }
+    match Ice::open_from(store, &At::default(), Vec::new()) {
+        Ok(ice) => ice.files(name),
+        // There is none, or the server does not say so.
+        Err(Error::Missing(_) | Error::Forbidden(_)) => files,
+        Err(error) => files.and(Err(error.at(name.display()))),
+    }
 }
 
 /// The array at a path, if there is one, and which files say so.
@@ -325,7 +368,7 @@ pub fn find_array(path: &Path, far: Option<&Arc<Files>>, seen: &mut Seen) -> Res
         let (bytes, file) = disk::read(&path, LONGEST)?.unzip();
         seen.is_young |= file.as_ref().is_some_and(|file| !file.is_settled());
         seen.files.push((name, file.map(|file| file.opened())));
-        bytes.map(|bytes| parse(&path, &bytes)).transpose()
+        bytes.map(|bytes| parse(&path, &loose::plain(bytes))).transpose()
     };
     let mut open = || match json("zarr.json")? {
         Some(about) => {
@@ -367,7 +410,7 @@ fn is_there(path: &Path, far: Option<&Arc<Files>>) -> Result<bool> {
 fn read(path: &Path, far: Option<&Arc<Files>>) -> Result<Option<Vec<u8>>> {
     match far {
         Some(far) => far.description(path),
-        None => Ok(disk::read(path, LONGEST)?.map(|(bytes, _)| bytes)),
+        None => Ok(disk::read(path, LONGEST)?.map(|(bytes, _)| loose::plain(bytes))),
     }
 }
 

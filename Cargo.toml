@@ -35,6 +35,8 @@ pyo3 = { version = "0.30.1", features = ["abi3-py311"], optional = true }
 serde = { version = "1", features = ["derive"] }
 # Without `float_roundtrip`, some numbers are off by their last bit.
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order", "raw_value"] }
+# The same one as in bolide.
+zstd-safe = { version = "8.5", default-features = false }
 
 [lints]
 workspace = true

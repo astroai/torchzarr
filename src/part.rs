@@ -22,14 +22,50 @@ const FOR_THREADS: usize = 1 << 18;
 /// Values from up to so many chunks are copied together, for example those of all polarizations. See [`Strip::copy`].
 pub const MOST: usize = 4;
 
-/// The same bytes of every row: where they are in the chunk, where they go in the result, and how many they are.
-pub struct Run {
-    pub from: usize,
-    pub to: usize,
+/// The same bytes of every row, in pieces of the same size.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Runs {
+    /// Where some pieces are in the chunk, and where they go in the result.
+    pub starts: Vec<(usize, usize)>,
     pub size: usize,
+    /// Each of them is the first of so many, with a fixed way from one to the next in the chunk and in the result.
+    pub count: usize,
+    pub near: usize,
+    pub far: usize,
+}
+
+impl Runs {
+    /// A single piece.
+    pub fn one(from: usize, to: usize, size: usize) -> Runs {
+        Runs { starts: vec![(from, to)], size, count: 1, near: 0, far: 0 }
+    }
+
+    /// Whether there is one piece of so many bytes.
+    pub fn is_one(&self, size: usize) -> bool {
+        self.starts.len() * self.count == 1 && self.size == size
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.starts.len() * self.count * self.size
+    }
+
+    /// Nothing in the chunk is in front of these bytes or behind them.
+    pub fn range(&self) -> Range<usize> {
+        match (self.starts.first(), self.starts.last(), self.count) {
+            (Some((first, _)), Some((last, _)), 1..) => *first..last + (self.count - 1) * self.near + self.size,
+            _ => 0..0,
+        }
+    }
+
+    /// Where each piece is, and where it goes.
+    pub fn iter(&self) -> impl Iterator<Item = (usize, usize)> {
+        let one = |i: usize, (from, to): (usize, usize)| (from + i * self.near, to + i * self.far);
+        self.starts.iter().flat_map(move |&start| (0..self.count).map(move |i| one(i, start)))
+    }
 }
 
 /// Goes through rows of a chunk, with some of them at a time.
+#[derive(Clone)]
 pub struct Cursor<'a> {
     rows: &'a [Range<usize>],
     /// Of the first range.
@@ -55,6 +91,12 @@ impl<'a> Cursor<'a> {
         start..end
     }
 
+    fn skip(&mut self, mut count: usize) {
+        while count > 0 && !self.rows.is_empty() {
+            count -= self.next(count).len();
+        }
+    }
+
     /// The next `count` rows, or all that are left.
     pub fn take(&mut self, mut count: usize) -> Vec<Range<usize>> {
         let some = iter::from_fn(|| {
@@ -66,26 +108,40 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// Rows that follow each other in the chunk and in the result.
+/// Rows that follow each other in the result.
 struct Strip<'a> {
-    rows: Range<usize>,
+    /// They are the next ones here.
+    rows: Cursor<'a>,
     out: &'a mut [u8],
 }
 
 impl Strip<'_> {
     /// Copy from one chunk, or from several with values that are next to each other in the result.
     fn copy(&mut self, sources: &[Source], row_bytes: usize) {
+        let mut cursor = self.rows.clone();
+        let mut rest = &mut *self.out;
+        while !rest.is_empty() {
+            let rows = cursor.next(rest.len() / row_bytes);
+            let (out, after) = rest.split_at_mut(rows.len() * row_bytes);
+            Strip::copy_near(rows, out, sources, row_bytes);
+            rest = after;
+        }
+    }
+
+    /// The same for rows that follow each other in the chunk too.
+    fn copy_near(rows: Range<usize>, out: &mut [u8], sources: &[Source], row_bytes: usize) {
         let first = &sources[0];
-        let (rows, out, runs) = (&self.rows, &mut *self.out, first.runs());
+        let runs = first.runs();
         let near = first.part.wanted.row_bytes;
         let (bytes, step) = match first.values {
             Values::Placed => return,
+            // A row can be a single number, so these go together.
+            Values::Same { run, .. } if first.part.takes_all => return repeat(run, out),
             Values::Same { run, .. } => (0..run.len(), 0),
-            Values::Here(found) if found.is_empty() => (rows.start * near..rows.end * near, near),
             Values::Here(found) if first.part.takes_all => {
-                let all = Run { from: 0, to: 0, size: out.len() };
-                return found.copy(first.chunk, rows.start * near..rows.end * near, out, &[all]);
+                return found.copy_all(first.chunk, rows.start * near..rows.end * near, out);
             }
+            Values::Here(found) if found.is_empty() => (rows.start * near..rows.end * near, near),
             Values::Here(found) => {
                 for (row, out) in rows.clone().zip(out.chunks_mut(row_bytes)) {
                     found.copy(first.chunk, row * near..(row + 1) * near, out, runs);
@@ -145,11 +201,12 @@ impl Target<'_, '_> {
         for out in &mut *self.outs {
             let mut rest = &mut **out;
             while !rest.is_empty() {
-                let rows = cursor.next(room.min(rest.len() / self.row_bytes));
-                room -= rows.len();
-                let (out, after) = rest.split_at_mut(rows.len() * self.row_bytes);
+                let count = room.min(rest.len() / self.row_bytes);
+                room -= count;
+                let (out, after) = rest.split_at_mut(count * self.row_bytes);
                 rest = after;
-                block.push(Strip { rows, out });
+                block.push(Strip { rows: cursor.clone(), out });
+                cursor.skip(count);
                 if room == 0 {
                     blocks.push(take(&mut block));
                     room = most;
@@ -207,7 +264,7 @@ pub struct Part<'a> {
     pub wanted: Wanted<'a>,
     /// How many bytes that are, without those between them.
     pub bytes: usize,
-    pub runs: Vec<Run>,
+    pub runs: Runs,
     /// Whether the rows of the result are the rows of the chunk as they are.
     pub takes_all: bool,
 }
@@ -218,7 +275,7 @@ pub enum Values {
     Placed,
     /// Nobody wrote this chunk, so all of its values are the same, and here are those of one run. A row of the chunk can
     /// be much longer than the array.
-    Same { run: Vec<u8>, runs: Vec<Run> },
+    Same { run: Vec<u8>, runs: Runs },
     /// They are in these blocks, or else in the memory for the chunk.
     Here(Found),
 }
@@ -242,7 +299,7 @@ impl Source<'_> {
     }
 
     /// Where each row has its values in [`Source::bytes`], and where they go.
-    fn runs(&self) -> &[Run] {
+    fn runs(&self) -> &Runs {
         match self.values {
             Values::Same { runs, .. } => runs,
             _ => &self.part.runs,
@@ -257,10 +314,9 @@ impl Source<'_> {
             _ => false,
         };
         let (mine, runs) = (self.runs(), first.runs());
-        let is_next = |(run, first): (&Run, &Run)| {
-            run.size == first.size && run.from == first.from && run.to == first.to + n * run.size
-        };
-        is_alike && mine.len() == runs.len() && mine.iter().zip(runs).all(is_next)
+        let starts = runs.starts.iter().map(|(from, to)| (*from, to + n * runs.size));
+        let is_regular = |runs: &Runs| (runs.size, runs.count, runs.near, runs.far);
+        is_alike && is_regular(mine) == is_regular(runs) && mine.starts.iter().copied().eq(starts)
     }
 }
 
@@ -298,7 +354,7 @@ impl Union {
         Part {
             place: one.place.clone(),
             wanted: Wanted { rows: &self.rows, row_bytes: one.wanted.row_bytes, part: start..end },
-            runs: vec![Run { from: start, to: 0, size: end - start }],
+            runs: Runs::one(start, 0, end - start),
             takes_all: false,
             bytes: self.bytes,
             ..*one
@@ -314,9 +370,9 @@ impl Part<'_> {
 
     /// The values of a chunk that nobody wrote.
     pub fn same(&self, value: &[u8]) -> Values {
-        let size = self.runs.first().map_or(0, |run| run.size);
-        let runs = self.runs.iter().map(|run| Run { from: 0, ..*run });
-        Values::Same { run: value.repeat(size / value.len()), runs: runs.collect() }
+        let starts = self.runs.starts.iter().map(|(_, to)| (0, *to)).collect();
+        let runs = Runs { starts, near: 0, ..self.runs };
+        Values::Same { run: value.repeat(runs.size / value.len()), runs }
     }
 
     /// The memory for the result, if that takes the chunk as it is.
@@ -334,14 +390,18 @@ impl Part<'_> {
             Values::Same { run, .. } => return print(run),
             Values::Here(found) => found,
         };
-        let part = &self.wanted.part;
-        let rows = self.wanted.rows.iter().cloned().flatten();
+        let Wanted { rows, row_bytes, part } = &self.wanted;
         let mut values = Vec::new();
-        for row in rows.map(|row| row * self.wanted.row_bytes) {
-            let (start, size) = (values.len(), part.len());
+        let mut add = |bytes: Range<usize>| {
+            let (start, size) = (values.len(), bytes.len());
             values.resize(start + size, 0);
-            let all = Run { from: 0, to: 0, size };
-            found.copy(chunk, row + part.start..row + part.end, &mut values[start..], &[all]);
+            found.copy_all(chunk, bytes, &mut values[start..]);
+        };
+        match self.takes_all {
+            true => rows.iter().for_each(|rows| add(rows.start * row_bytes..rows.end * row_bytes)),
+            false => rows.iter().cloned().flatten().for_each(|row| {
+                add(row * row_bytes + part.start..row * row_bytes + part.end);
+            }),
         }
         print(&values)
     }
@@ -428,21 +488,35 @@ impl Part<'_> {
     }
 }
 
+/// Fill all of this with the same bytes, again and again.
+fn repeat(bytes: &[u8], out: &mut [u8]) {
+    if let [byte] = bytes {
+        return out.fill(*byte);
+    }
+    let mut done = bytes.len().min(out.len());
+    out[..done].copy_from_slice(&bytes[..done]);
+    while 0 < done && done < out.len() {
+        let more = done.min(out.len() - done);
+        out.copy_within(..more, done);
+        done += more;
+    }
+}
+
 /// Copy these runs of every row, from several chunks with runs that follow each other in the result. A row has `near` bytes in
 /// a chunk, or none if all rows are the same, and `far` in the result.
-pub fn copy<const M: usize>(from: [&[u8]; M], near: usize, out: &mut [u8], far: usize, runs: &[Run]) {
-    // All runs have the same size, and mostly it is the one of a few values.
-    match runs.first().map_or(0, |run| run.size) {
+pub fn copy<const M: usize>(from: [&[u8]; M], near: usize, out: &mut [u8], far: usize, runs: &Runs) {
+    // Mostly, this is the size of a few values.
+    match runs.size {
         1 => copy_sized::<1, M>(from, near, out, far, runs),
         2 => copy_sized::<2, M>(from, near, out, far, runs),
         4 => copy_sized::<4, M>(from, near, out, far, runs),
         8 => copy_sized::<8, M>(from, near, out, far, runs),
         16 => copy_sized::<16, M>(from, near, out, far, runs),
-        _ => {
+        size => {
             for (row, out) in out.chunks_mut(far).enumerate() {
-                for run in runs {
-                    for (from, out) in from.iter().zip(out[run.to..].chunks_mut(run.size)) {
-                        out.copy_from_slice(&from[row * near + run.from..][..run.size]);
+                for (start, to) in runs.iter() {
+                    for (from, out) in from.iter().zip(out[to..].chunks_mut(size)) {
+                        out.copy_from_slice(&from[row * near + start..][..size]);
                     }
                 }
             }
@@ -450,14 +524,19 @@ pub fn copy<const M: usize>(from: [&[u8]; M], near: usize, out: &mut [u8], far: 
     }
 }
 
-fn copy_sized<const N: usize, const M: usize>(from: [&[u8]; M], near: usize, out: &mut [u8], far: usize, runs: &[Run]) {
-    let rows = out.len() / far;
-    for run in runs {
-        for row in 0..rows {
-            let start = row * near + run.from;
-            let out = &mut out[row * far + run.to..][..N * M];
-            for (from, out) in from.iter().zip(out.as_chunks_mut::<N>().0) {
-                out.copy_from_slice(&from[start..][..N]);
+fn copy_sized<const N: usize, const M: usize>(from: [&[u8]; M], near: usize, out: &mut [u8], far: usize, runs: &Runs) {
+    let (rows, pieces) = ((out.len() / far, near, far), (runs.count, runs.near, runs.far));
+    // It is quicker to go through many at once.
+    let (few, many) = if rows.0 < pieces.0 { (rows, pieces) } else { (pieces, rows) };
+    for (start, to) in &runs.starts {
+        for i in 0..few.0 {
+            let (start, to) = (start + i * few.1, to + i * few.2);
+            for j in 0..many.0 {
+                let start = start + j * many.1;
+                let out = &mut out[to + j * many.2..][..N * M];
+                for (from, out) in from.iter().zip(out.as_chunks_mut::<N>().0) {
+                    out.copy_from_slice(&from[start..][..N]);
+                }
             }
         }
     }

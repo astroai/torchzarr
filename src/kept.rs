@@ -14,7 +14,7 @@ use bolide_base::recent::Recent;
 use bolide_far::Piece;
 
 use crate::chunk::Chunk;
-use crate::part::{self, Run};
+use crate::part::{self, Runs};
 
 /// So many bytes can stay before the first of them have to be of use.
 const CREDIT: isize = 256 << 20;
@@ -177,33 +177,42 @@ impl Found {
     }
 
     /// Copy parts of a row, which are in the blocks that are here, or else in `chunk`.
-    pub fn copy(&self, chunk: &[u8], row: Range<usize>, out: &mut [u8], runs: &[Run]) {
-        if self.blocks.is_empty() {
-            return part::copy([&chunk[row.clone()]], row.len(), out, out.len(), runs);
+    pub fn copy(&self, chunk: &[u8], row: Range<usize>, out: &mut [u8], runs: &Runs) {
+        if let Some(row) = self.one_place(chunk, &row) {
+            return part::copy([row], row.len(), out, out.len(), runs);
         }
-        let (first, last) = (row.start / self.size, (row.end - 1) / self.size);
-        if first == last {
-            return match self.block(first) {
-                Some(block) => {
-                    let row = row.start - first * self.size..row.end - first * self.size;
-                    part::copy([&block[row.clone()]], row.len(), out, out.len(), runs);
-                }
-                None => part::copy([&chunk[row.clone()]], row.len(), out, out.len(), runs),
-            };
+        for (from, to) in runs.iter() {
+            let from = row.start + from;
+            self.copy_all(chunk, from..from + runs.size, &mut out[to..][..runs.size]);
         }
-        for run in runs {
-            let (mut from, mut to, end) = (row.start + run.from, run.to, row.start + run.from + run.size);
-            while from < end {
-                let number = from / self.size;
-                let start = number * self.size;
-                let n = end.min(start + self.size) - from;
-                let bytes = match self.block(number) {
-                    Some(block) => &block[from - start..][..n],
-                    None => &chunk[from..][..n],
-                };
-                out[to..][..n].copy_from_slice(bytes);
-                (from, to) = (from + n, to + n);
+    }
+
+    /// Copy these bytes of the chunk.
+    pub fn copy_all(&self, chunk: &[u8], bytes: Range<usize>, out: &mut [u8]) {
+        if let Some(bytes) = self.one_place(chunk, &bytes) {
+            return out.copy_from_slice(bytes);
+        }
+        let (mut from, mut rest) = (bytes.start, out);
+        while !rest.is_empty() {
+            let end = (from / self.size + 1) * self.size;
+            let (out, after) = rest.split_at_mut(rest.len().min(end - from));
+            if let Some(bytes) = self.one_place(chunk, &(from..from + out.len())) {
+                out.copy_from_slice(bytes);
             }
+            (from, rest) = (end, after);
         }
+    }
+
+    /// These bytes of the chunk, if they are not in several blocks.
+    fn one_place<'a>(&'a self, chunk: &'a [u8], bytes: &Range<usize>) -> Option<&'a [u8]> {
+        if self.blocks.is_empty() || bytes.is_empty() {
+            return Some(&chunk[bytes.clone()]);
+        }
+        let number = bytes.start / self.size;
+        let is_in_one = (bytes.end - 1) / self.size == number;
+        is_in_one.then(|| match self.block(number) {
+            Some(block) => &block[bytes.start - number * self.size..bytes.end - number * self.size],
+            None => &chunk[bytes.clone()],
+        })
     }
 }

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 
 use bolide_base::lock::Lock;
 use bolide_base::{Result, Version};
@@ -12,6 +12,7 @@ use serde_json::value::RawValue;
 
 use crate::error::damaged;
 use crate::group::LONGEST;
+use crate::loose;
 
 /// The files with descriptions that a folder can have.
 const DESCRIPTIONS: [&str; 4] = ["zarr.json", ".zarray", ".zgroup", ".zattrs"];
@@ -27,6 +28,10 @@ pub struct Files {
     known: Lock<Known>,
     /// How often somebody has written here in this process.
     changes: AtomicU64,
+    /// The name of the version that this is, if the store keeps the older ones too.
+    snapshot: Option<String>,
+    /// Whether the store has no place for a chunk that is behind the end of its array.
+    grows_first: AtomicBool,
 }
 
 /// The descriptions that have come, by the paths of their files.
@@ -46,8 +51,17 @@ impl std::fmt::Debug for Files {
 
 impl Files {
     pub fn open(store: Arc<dyn Store>, name: impl Into<PathBuf>) -> Result<Arc<Files>> {
+        Files::new(store, name.into(), None)
+    }
+
+    /// The same for one version of a store.
+    pub fn of_version(store: Arc<dyn Store>, name: impl Into<PathBuf>, snapshot: String) -> Result<Arc<Files>> {
+        Files::new(store, name.into(), Some(snapshot))
+    }
+
+    fn new(store: Arc<dyn Store>, name: PathBuf, snapshot: Option<String>) -> Result<Arc<Files>> {
         let (known, changes) = (Lock::default(), AtomicU64::new(0));
-        let files = Files { far: Far::new(store), name: name.into(), known, changes };
+        let files = Files { far: Far::new(store), name, known, changes, snapshot, grows_first: AtomicBool::new(false) };
         let explain = |error| damaged!("{}: {error}", files.name.display());
         // Which version it is shows in the answers. All of them together cost one round trip.
         let summary = files.far.ask(&[file(".zmetadata")])?;
@@ -63,7 +77,7 @@ impl Files {
                 files.known.lock().all = Some(all);
             }
         } else if let Ok(Some(bytes)) = summary[0].wait() {
-            let about: Summary = serde_json::from_slice(bytes.get()).map_err(explain)?;
+            let about: Summary = serde_json::from_slice(&loose::plain(bytes.get().to_vec())).map_err(explain)?;
             files.known.lock().all = Some(about.metadata);
         }
         Ok(Arc::new(files))
@@ -71,6 +85,14 @@ impl Files {
 
     pub fn name(&self) -> &Path {
         &self.name
+    }
+
+    pub fn snapshot(&self) -> Option<&str> {
+        self.snapshot.as_deref()
+    }
+
+    pub fn grows_first(&self) -> &AtomicBool {
+        &self.grows_first
     }
 
     /// The path of something in the store, from its name with that of the store in front of it. On Windows, paths have
@@ -143,12 +165,12 @@ impl Files {
     }
 
     /// Write a description.
-    pub fn describe(&self, path: &Path, text: &[u8]) -> Result<()> {
+    pub fn describe(&self, path: &Path, text: Vec<u8>) -> Result<()> {
         let path = self.inside(path);
-        let written = self.far.put(vec![(path.clone(), text.to_vec())])?;
+        let written = self.far.put(vec![(path.clone(), text.clone())])?;
         written.into_iter().try_for_each(Written::wait)?;
         self.has_changed();
-        self.known.lock().set(path, Some(text.to_vec()))
+        self.known.lock().set(path, Some(loose::plain(text)))
     }
 
     /// Write the files of chunks, and do not wait for any.
@@ -236,7 +258,7 @@ fn answers(asked: &[Asked]) -> Result<Vec<Option<Vec<u8>>>> {
     if !answers.iter().any(|answer| matches!(answer, Ok(Some(_)))) {
         answers.iter().try_for_each(|answer| answer.clone().map(drop))?;
     }
-    let found = |answer: Result<Option<Piece>>| answer.ok().flatten().map(|bytes| bytes.get().to_vec());
+    let found = |answer: Result<Option<Piece>>| answer.ok().flatten().map(|bytes| loose::plain(bytes.get().to_vec()));
     Ok(answers.into_iter().map(found).collect())
 }
 

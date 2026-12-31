@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use bolide_base::slow::{WINDOW, is_slow, may_be_very_slow, wait_for_all};
 use bolide_base::steady::steady_by;
-use bolide_base::{Element, Result, Version, pool};
+use bolide_base::{Element, Result, Version, memory, pool};
 use bolide_far::Asked;
 use bolide_gather::{Block, Encoding, Gather, Goal, Origin, each_part, meanwhile, past_the_cache};
 
@@ -19,7 +19,7 @@ use crate::chunk::{Chunk, Opened};
 use crate::codec::{Codec, Desk, Layout, MOST_KEPT, PART, Room, fetch};
 use crate::error::{argument, damaged, unsupported};
 use crate::kept::Found;
-use crate::part::{self, Cursor, Part, Run, Source, Target, Values, Wanted};
+use crate::part::{self, Cursor, Part, Runs, Source, Target, Values, Wanted};
 use crate::{Array, ask_all};
 
 /// With more tasks than this for each thread, it is worth to find out first how slow the files are, and it does not matter
@@ -34,8 +34,18 @@ const TOGETHER: usize = 1 << 22;
 const MOST_TOGETHER: usize = 256;
 /// It takes longer to start threads than to unpack fewer bytes than this.
 const FOR_THREADS: usize = 1 << 18;
+/// If places in a file are not further apart than this, it takes longer to look at each of them than to read all.
+const NEAR: usize = 1 << 10;
+/// For fewer rows, it does not matter how they are read.
+const MANY_ROWS: usize = 1 << 12;
+/// If one of so many short rows is wanted, it is quicker to read all of them.
+const NEAR_ROWS: u64 = 1 << 6;
+/// And at most so many bytes at once.
+const MOST_BETWEEN: usize = 1 << 26;
 /// If the parts of a row are shorter than this, it takes too long to divide the rows.
 const SHORT: usize = 64;
+/// Nobody packs so many bytes, or fewer, on their own.
+const WIDE: usize = 1 << 12;
 
 /// `count` places along an axis, from `start` on, and `step` apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,11 +140,23 @@ impl Array {
     /// Read a part of the array: a span of every axis.
     pub fn read(&self, spans: &[Span], out: &mut [u8], threads: usize) -> Result<()> {
         self.check(0, spans)?;
-        let Some((first, rest)) = spans.split_first() else {
-            return self.read_rows(0, &[0], &[], out, threads);
+        let Some((first, rest)) = spans.split_first().filter(|_| self.has_long_rows(spans)) else {
+            return self.read_rows(0, &[0], spans, out, threads);
         };
         let rows: Vec<_> = (0..first.count).map(|i| (first.start + i * first.step) as u64).collect();
         self.read_rows(1, &rows, rest, out, threads)
+    }
+
+    /// Whether a read of these spans should be one of rows, for [`Array::read_rows`]. If they are short, there are so many
+    /// that it takes longer to look at each of them than to copy it, so there should be a single one that has all.
+    pub(crate) fn has_long_rows(&self, spans: &[Span]) -> bool {
+        let (Some((first, rest)), Some((_, chunk))) = (spans.split_first(), self.chunks.split_first()) else {
+            return false;
+        };
+        let row_bytes = rest.iter().map(|span| span.count).product::<usize>() * self.stored;
+        // Between wide steps, there can be blocks that nobody has to unpack.
+        let step = first.step.saturating_mul(chunk.iter().product::<usize>() * self.stored);
+        row_bytes >= SHORT || step >= WIDE
     }
 
     pub(crate) fn check(&self, axes: usize, section: &[Span]) -> Result<()> {
@@ -161,12 +183,92 @@ impl Array {
             return Err(argument!("{}: {wanted} bytes do not fit into {}", self.path().display(), out.len()));
         }
         let threads = threads.min(pool::available()).max(1);
+        if axes == 1 && !out.is_empty() && self.are_near(rows, section) {
+            return self.read_near(rows, section, out, threads);
+        }
         let done = match &self.uneven {
             _ if out.is_empty() => Ok(()),
             Some(uneven) => uneven.read(self, axes, rows, section, out, threads),
             None => read.all(out, threads),
         };
         done.map_err(|error| error.at(self.path().display()))
+    }
+}
+
+impl Array {
+    /// Whether these are many short rows, and so close together that it is quicker to read all that is between them too.
+    fn are_near(&self, rows: &[u64], section: &[Span]) -> bool {
+        if rows.len() < MANY_ROWS || self.has_long_rows(&[&[Span::first(1)], section].concat()) {
+            return false;
+        }
+        let step = self.chunks[0].max(1) as u64;
+        self.parts_of(rows, section).all(|rows| {
+            let (first, last) = ends(rows);
+            let mut counts = vec![0; ((last / step - first / step) as usize).saturating_add(1).min(rows.len())];
+            // Nobody needs a chunk without any of these rows.
+            let is_counted = rows.iter().all(|row| {
+                let count = counts.get_mut((row / step - first / step) as usize);
+                count.map(|count| *count += 1).is_some()
+            });
+            is_counted && counts.iter().all(|&count| count * NEAR_ROWS >= step.min(last - first + 1))
+        })
+    }
+
+    /// Rows that are in order can be read in parts, so that the memory for what is between them has a limit.
+    fn parts_of<'a>(&self, rows: &'a [u64], section: &[Span]) -> impl Iterator<Item = &'a [u64]> + use<'a> {
+        let step = self.chunks[0].max(1);
+        let row_bytes = section.iter().map(|span| span.count).product::<usize>() * self.stored;
+        let most = ((MOST_BETWEEN / row_bytes.max(1)).next_multiple_of(step)) as u64;
+        let (is_sorted, mut rest) = (rows.is_sorted(), rows);
+        iter::from_fn(move || {
+            let end = (rest.first()? / step as u64 * step as u64).saturating_add(most);
+            let count = if is_sorted { rest.partition_point(|&row| row < end) } else { rest.len() };
+            let (part, after) = rest.split_at(count);
+            rest = after;
+            Some(part)
+        })
+    }
+
+    /// Read those.
+    fn read_near(&self, rows: &[u64], section: &[Span], mut out: &mut [u8], threads: usize) -> Result<()> {
+        let row_bytes = out.len() / rows.len();
+        for rows in self.parts_of(rows, section) {
+            let (some, after) = out.split_at_mut(rows.len() * row_bytes);
+            out = after;
+            let (first, last) = ends(rows);
+            let all = Span { start: first as usize, count: (last - first + 1) as usize, step: 1 };
+            let mut between = memory::Buffer::new(all.count * row_bytes)?;
+            self.read(&[&[all], section].concat(), &mut between, threads)?;
+            let parts = rows.chunks(MANY_ROWS).zip(some.chunks_mut(MANY_ROWS * row_bytes)).collect();
+            pool::run_each(parts, threads, |(rows, out)| {
+                match row_bytes {
+                    1 => pick::<1>(&between, first, rows, out),
+                    2 => pick::<2>(&between, first, rows, out),
+                    4 => pick::<4>(&between, first, rows, out),
+                    8 => pick::<8>(&between, first, rows, out),
+                    _ => {
+                        for (row, out) in rows.iter().zip(out.chunks_mut(row_bytes)) {
+                            out.copy_from_slice(&between[(row - first) as usize * row_bytes..][..row_bytes]);
+                        }
+                    }
+                }
+                Ok::<_, bolide_base::Error>(())
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// The first and the last one of some rows in any order.
+fn ends(rows: &[u64]) -> (u64, u64) {
+    rows.iter().fold((u64::MAX, 0), |(first, last), &row| (first.min(row), last.max(row)))
+}
+
+/// Copy some rows of `N` bytes from all of them that begin with `first`.
+fn pick<const N: usize>(all: &[u8], first: u64, rows: &[u64], out: &mut [u8]) {
+    let all = all.as_chunks::<N>().0;
+    for (row, out) in rows.iter().zip(out.as_chunks_mut::<N>().0) {
+        *out = all[(row - first) as usize];
     }
 }
 
@@ -475,7 +577,7 @@ impl Read<'_> {
         let (codecs, chunk_bytes) = (&self.array.codecs, self.chunk_bytes());
         let parts = chunk_bytes / codecs.part_bytes().unwrap_or(chunk_bytes).max(1);
         // Every row of a part would be a read of its own.
-        let is_plain = codecs.codec == Codec::Nothing && chunk_bytes > SMALL;
+        let is_plain = codecs.codec == Codec::Nothing && chunk_bytes > SMALL && self.rows.len() > 1;
         let is_short = row_bytes < SHORT * ranges.len();
         // Each of these is more work than the one before, so it has to be better by this factor.
         let (mut way, mut best, mut is_divided) = (Way::Alone, busy(tasks.len()), false);
@@ -568,8 +670,6 @@ impl Read<'_> {
     /// What is wanted of a chunk: these rows, and a section of the axes behind them.
     fn part<'b>(&'b self, place: Vec<usize>, section: &'b [Span], rows: &'b [Range<usize>]) -> Part<'b> {
         let runs = self.runs(section, &place[self.axes..]);
-        let first = runs.first().map_or(0, |run| run.from);
-        let last = runs.last().map_or(0, |run| run.from + run.size);
         let row_bytes = self.array.chunks[self.axes..].iter().product::<usize>() * self.size;
         let out_bytes = section.iter().map(|span| span.count).product::<usize>() * self.out_size;
         Part {
@@ -578,9 +678,9 @@ impl Read<'_> {
             place,
             section,
             chunk_bytes: self.chunk_bytes(),
-            takes_all: out_bytes == row_bytes && matches!(&*runs, [run] if run.size == row_bytes),
-            bytes: rows.iter().map(Range::len).sum::<usize>() * runs.iter().map(|run| run.size).sum::<usize>(),
-            wanted: Wanted { rows, row_bytes, part: first..last },
+            takes_all: out_bytes == row_bytes && runs.is_one(row_bytes),
+            bytes: rows.iter().map(Range::len).sum::<usize>() * runs.bytes(),
+            wanted: Wanted { rows, row_bytes, part: runs.range() },
             runs,
         }
     }
@@ -647,7 +747,9 @@ impl Read<'_> {
         // for the values of every row.
         let is_field = self.size != self.out_size;
         let is_quicker = part.chunk_bytes <= SMALL && !part.takes_all && !part.is_small(part.chunk_bytes) || is_field;
-        let is_whole = codecs.wants_whole(chunk) || codecs.codec == Codec::Nothing && (is_quicker || target.is_none());
+        let is_dense = part.wanted.rows.len() > part.chunk_bytes / NEAR;
+        let is_quicker = is_quicker || is_dense || target.is_none();
+        let is_whole = codecs.wants_whole(chunk) || codecs.codec == Codec::Nothing && is_quicker;
         let mut packed = Some(packed);
         // What has come from a server is in memory already.
         let mut load = || match (chunk.bytes(), packed.take()) {
@@ -727,29 +829,26 @@ impl Read<'_> {
 
     /// The bytes of a row that a chunk has, by its place along the axes behind the rows. They come in the order of the
     /// chunk.
-    fn runs(&self, section: &[Span], place: &[usize]) -> Vec<Run> {
+    fn runs(&self, section: &[Span], place: &[usize]) -> Runs {
         let chunks = &self.array.chunks[self.axes..];
-        let mut runs = vec![Run { from: self.array.start, to: 0, size: self.out_size }];
+        let mut runs = Runs::one(self.array.start, 0, self.out_size);
         // Bytes from one place of an axis to the next, in the chunk and in the result.
         let (mut near, mut far) = (self.size, self.out_size);
         for axis in (0..section.len()).rev() {
             let (range, inner) = section[axis].inside(place[axis], chunks[axis]);
-            let is_run = |run: &Run| run.size == near && near == far;
-            if let [run] = &mut *runs
-                && is_run(run)
-                && inner.step == 1
-            {
-                *run = Run {
-                    from: run.from + inner.start * near,
-                    to: run.to + range.start * far,
-                    size: inner.count * near,
-                };
-            } else {
-                let places = (0..inner.count).map(|i| ((inner.start + i * inner.step) * near, (range.start + i) * far));
-                let copies = places.flat_map(|(from, to)| {
-                    runs.iter().map(move |run| Run { from: run.from + from, to: run.to + to, size: run.size })
-                });
-                runs = copies.collect();
+            for (from, to) in &mut runs.starts {
+                (*from, *to) = (*from + inner.start * near, *to + range.start * far);
+            }
+            let step = inner.step * near;
+            if runs.is_one(near) && near == far && inner.step == 1 {
+                runs.size = inner.count * near;
+            } else if runs.count == 1 {
+                runs = Runs { count: inner.count, near: step, far, ..runs };
+            } else if inner.count != 1 {
+                let starts = &runs.starts;
+                let copies =
+                    (0..inner.count).flat_map(|i| starts.iter().map(move |(from, to)| (from + i * step, to + i * far)));
+                runs.starts = copies.collect();
             }
             near *= chunks[axis];
             far *= section[axis].count;

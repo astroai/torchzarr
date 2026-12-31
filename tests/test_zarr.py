@@ -1,6 +1,7 @@
 """Zarr stores as zarr-python writes them."""
 
 import json
+import math
 import time
 
 import numcodecs
@@ -449,6 +450,12 @@ FILLS = [
     (3, "uint8", 255, 255),
     (3, "int64", -(2**63), -(2**63)),
     (3, "complex128", ["NaN", "0x3ff0000000000000"], complex(np.nan, 1)),
+    # As some programs write them, and Python reads them.
+    (2, ">u2", "7", 7),
+    (2, "<f4", "-1.5", -1.5),
+    (2, "<f4", math.nan, np.nan),
+    (3, "float32", -math.inf, -np.inf),
+    (2, "<c8", [math.nan, 1.5], complex(np.nan, 1.5)),
 ]
 
 
@@ -463,6 +470,8 @@ def test_values_of_chunks_that_nobody_wrote(tmp_path, version, dtype, fill, valu
     [
         (2, {"dtype": "<i4", "fill_value": 7.5}, "the value 7.5 of empty chunks is no int32"),
         (2, {"dtype": "|u1", "fill_value": 256}, "the value 256 of empty chunks is no uint8"),
+        (2, {"dtype": "|u1", "fill_value": "7.5"}, "of empty chunks is no uint8"),
+        (2, {"dtype": "|b1", "fill_value": "0"}, 'the value "0" of empty chunks is no bool'),
         (2, {"dtype": "<i8", "fill_value": 1e300}, "of empty chunks is no int64"),
         (2, {"dtype": "<U4", "fill_value": "nothing"}, 'empty text is "nothing"'),
         (2, {"dtype": "<f16"}, 'there is no type "<f16"'),

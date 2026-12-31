@@ -3,14 +3,15 @@
 use bolide_base::DType;
 use half::{bf16, f16};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyComplex, PyDict, PyList};
+use pyo3::types::{PyBytes, PyComplex, PyDict, PyList, PyString};
 
+use crate::loose::{HALF, NUMBER, NUMBERS, half};
 use crate::{Array, Form, Kind, Map, Value};
 
 pub fn dictionary<'py>(py: Python<'py>, map: &Map) -> PyResult<Bound<'py, PyDict>> {
     let made = PyDict::new(py);
     for (name, value) in map {
-        made.set_item(name, object(py, value)?)?;
+        made.set_item(text(py, name)?, object(py, value)?)?;
     }
     Ok(made)
 }
@@ -24,13 +25,36 @@ fn object<'py>(py: Python<'py>, value: &Value) -> PyResult<Bound<'py, PyAny>> {
             (_, Some(number)) => number.into_pyobject(py)?.into_any(),
             _ => number.as_f64().into_pyobject(py)?,
         },
-        Value::String(text) => text.into_pyobject(py)?.into_any(),
+        Value::String(found) => match found.strip_prefix(NUMBER).filter(|name| NUMBERS.contains(name)) {
+            Some(name) => name.parse::<f64>().ok().into_pyobject(py)?,
+            None => text(py, found)?.into_any(),
+        },
         Value::Array(values) => {
             let values: PyResult<Vec<_>> = values.iter().map(|value| object(py, value)).collect();
             PyList::new(py, values?)?.into_any()
         }
         Value::Object(map) => dictionary(py, map)?.into_any(),
     })
+}
+
+/// The same text, with halves of letters in it if it had some.
+fn text<'py>(py: Python<'py>, found: &str) -> PyResult<Bound<'py, PyString>> {
+    if !found.contains(HALF) {
+        return Ok(PyString::new(py, found));
+    }
+    let mut parts = found.split(HALF);
+    let mut bytes = parts.next().unwrap_or_default().as_bytes().to_vec();
+    for part in parts {
+        match half(part) {
+            Some(half) => {
+                let last = |shift: u32| 0x80 | (half >> shift & 0x3f) as u8;
+                bytes.extend([0xe0 | (half >> 12) as u8, last(6), last(0)]);
+                bytes.extend(&part.as_bytes()[4..]);
+            }
+            None => bytes.extend(format!("{HALF}{part}").bytes()),
+        }
+    }
+    PyString::from_encoded_object(&PyBytes::new(py, &bytes), Some(c"utf-8"), Some(c"surrogatepass"))
 }
 
 /// The value that chunks have which nobody wrote, exactly as it is in a tensor, or None if the file does not say.

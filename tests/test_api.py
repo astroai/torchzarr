@@ -301,3 +301,34 @@ def test_a_description_that_changes(tmp_path):
             zarr.open_array(tmp_path / "store" / name, mode="r+").attrs["round"] = turn
     zarr.open_group(tmp_path / "store", mode="r+").create_array("some", data=np.arange(3.0), overwrite=True)
     assert store["some"].shape == (3,) and store["some"].dtype == "float64"
+
+
+@pytest.mark.parametrize("compressors", [None, "auto"])
+@pytest.mark.parametrize("width", [None, 1, 3])
+def test_many_short_rows(tmp_path, compressors, width):
+    """Rows of a few bytes, for which the library should not do anything one by one."""
+    count = 60_000
+    trailing = () if width is None else (width,)
+    for dtype, chunk in [("i1", 25_000), ("<f4", 7000), (">i2", 60_000), ("<c16", 700)]:
+        values = rng.integers(-99, 99, (count, *trailing)).astype(dtype)
+        for chunks in {(chunk, *trailing), (chunk, *(1 for _ in trailing))}:
+            theirs = zarr.create_array(
+                tmp_path / "x", shape=values.shape, chunks=chunks, dtype=dtype, compressors=compressors, overwrite=True
+            )
+            theirs[:40_000] = values[:40_000]
+            expected = np.concatenate([values[:40_000], np.zeros_like(values[40_000:])])
+            array = torchzarr.open(tmp_path / "x", library="numpy")
+            some = rng.choice(count, 20_000)
+            far_apart = np.concatenate([np.arange(5000), np.arange(55_000, count)])
+            for key in [
+                *(slice(None), slice(3, -5), slice(1, None, 2), slice(5, 50_000, 37), slice(None, None, 5000)),
+                *(rng.random(count) < 0.3, rng.random(count) < 0.001, some, np.sort(some), some[:9], far_apart),
+            ]:
+                np.testing.assert_array_equal(array[key], expected[key])
+                if width == 3:
+                    np.testing.assert_array_equal(array[key, 1], expected[key, 1])
+                    if isinstance(key, slice):
+                        np.testing.assert_array_equal(array[key, ::2], expected[key, ::2])
+            starts = rng.integers(0, count - 40, (50, 1))
+            crops = array.crops(np.pad(starts, ((0, 0), (0, len(trailing)))), size=(40, *trailing))
+            np.testing.assert_array_equal(crops, np.stack([expected[start : start + 40] for (start,) in starts]))

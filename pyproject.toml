@@ -17,6 +17,7 @@ remote = ["fsspec[http]"]
 test = [
     "aiohttp",
     "fsspec",
+    "icechunk>=2",
     "numcodecs[pcodec,zfpy]",
     "numpy",
     "pytest",
